@@ -1,0 +1,17 @@
+.git
+.github
+**/node_modules
+**/target
+**/.env
+**/.env.*
+!**/.env.example
+existan.db
+existan.db-*
+*.db
+*.db-*
+web/dist
+**/__pycache__
+**/*.pyc
+.cursor
+opt
+artifacts

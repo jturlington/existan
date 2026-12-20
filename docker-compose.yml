@@ -1,0 +1,25 @@
+services:
+  existan:
+    build: .
+    image: existan:latest
+    ports:
+      - "8765:8765"
+    volumes:
+      - existan_data:/data
+    environment:
+      EXISTAN_HOST: "0.0.0.0"
+      EXISTAN_PORT: "8765"
+      EXISTAN_DB_PATH: "/data/existan.db"
+      EXISTAN_AUTH: "1"
+      # Set to 1 when terminating TLS at a reverse proxy:
+      # EXISTAN_COOKIE_SECURE: "1"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  existan_data:

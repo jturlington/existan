@@ -1,0 +1,12 @@
+*.db
+.env
+__pycache__/
+*.pyc
+web/node_modules/
+web/dist/
+server-rs/target/
+server-rs/existan.db*
+
+# Demo walkthrough videos stay out of git
+*.mp4
+docs/demo/*.mp4
