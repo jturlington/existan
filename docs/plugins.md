@@ -33,6 +33,23 @@ Windows (`run.ps1`):
 
 Failed loads and runtime errors are recorded per plugin (`recent_errors`) and shown in the Plugins modal. After-hook errors never fail the user's already-committed request.
 
+## Execution order
+
+- Plugins **load and run in alphabetical filename order** (`entries.sort()` over `*.lua` in `EXISTAN_PLUGINS_DIR`).
+- Within a single file, handlers run in the order `existan.on(...)` was called.
+- **`before_*` gates** run sequentially across plugins and **short-circuit** on the first rejection or error — later gates do not run.
+- **`after_*` hooks** all run sequentially in filename order even if an earlier plugin errors.
+- Tip: use numeric prefixes (`01-ready-gate.lua`, `02-wip-limit.lua`, `conf.d` style) whenever explicit ordering matters.
+
+## Error handling
+
+| Situation | Behavior |
+| --- | --- |
+| **Load / syntax errors** (startup or hot-reload) | Isolated to that file. Marked `Error` with `load_error` in the Plugins modal and `GET /api/plugins`. Other plugins keep running. |
+| **`before_*` gates** | Fail closed. Unhandled Lua error, memory cap (~16 MB), or instruction/timeout abort (~500k instructions / ~250 ms) rejects the action with HTTP **422** (`plugin handler error: …`), an MCP tool error, and the UI error banner. |
+| **`after_*` hooks** | Run post-commit. Errors never fail the user's request; they are logged to `recent_errors` in the Plugins modal. |
+| **Custom MCP tools & HTTP routes** | Caught per call, logged to `recent_errors`, and returned cleanly as an MCP tool error or HTTP error response. |
+
 ## Events — `existan.on(event, fn)`
 
 ### Before gates (`before_*`)

@@ -67,6 +67,8 @@ On Windows with `run.ps1`:
 .\run.ps1 -PluginsDir .\plugins\examples
 ```
 
+Files execute in **alphabetical filename order**. Prefix names (`01-ready-gate.lua`, `02-wip-limit.lua`) when you need explicit ordering across plugins.
+
 ## Write your own
 
 1. Create `something.lua` under your plugins directory (filename stem = plugin id).
