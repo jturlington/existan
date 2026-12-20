@@ -1,75 +1,102 @@
 <div align="center">
-<h1>Existan</h1>
-<p><strong>Single-binary Kanban built for agentic and human coexistence.</strong></p>
-<p>
-<a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat" alt="License: MIT" /></a>&nbsp;
-<img src="https://img.shields.io/badge/Rust-axum%20%2B%20tokio-dea584?style=flat&logo=rust&logoColor=white" alt="Rust" />&nbsp;
-<img src="https://img.shields.io/badge/UI-SolidJS%20%2B%20Tailwind-2c4f7c?style=flat&logo=solid&logoColor=white" alt="SolidJS" />&nbsp;
-<img src="https://img.shields.io/badge/DB-SQLite%20WAL-003B57?style=flat&logo=sqlite&logoColor=white" alt="SQLite WAL" />&nbsp;
-<img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-0ea5e9?style=flat" alt="MCP" />&nbsp;
-<img src="https://img.shields.io/badge/a11y-WCAG%202.1%20AA-22c55e?style=flat" alt="WCAG 2.1 AA" />
-</p>
-<p>
-<a href="#quick-start">Quick Start</a> ·
-<a href="#connect-an-ai-agent">MCP Agents</a> ·
-<a href="#features">Features</a> ·
-<a href="#configuration">Configuration</a>
-</p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/demo/existan-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/demo/existan-logo-light.svg" />
+    <img src="docs/demo/existan-logo-dark.svg" alt="existan" height="56" />
+  </picture>
+
+  <p>
+    Self-hosted Kanban board for humans and AI agents.<br />
+    Single Rust binary, SQLite, atomic card leases, built-in MCP server.
+  </p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white" alt="Rust" />
+    <img src="https://img.shields.io/badge/SolidJS-2c4f7c?style=flat&logo=solid&logoColor=white" alt="SolidJS" />
+    <img src="https://img.shields.io/badge/SQLite%20WAL-003B57?style=flat&logo=sqlite&logoColor=white" alt="SQLite WAL" />
+    <img src="https://img.shields.io/badge/MCP-0ea5e9?style=flat" alt="MCP" />
+    <img src="https://img.shields.io/badge/WCAG%202.1%20AA-22c55e?style=flat" alt="WCAG 2.1 AA" />
+  </p>
+
+  <p>
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#connect-an-ai-agent">Connect an Agent</a> ·
+    <a href="#how-it-works">How It Works</a> ·
+    <a href="#configuration">Configuration</a>
+  </p>
 </div>
 
 <br />
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/demo/existan-board-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/demo/existan-board-light.png" />
-  <img src="docs/demo/existan-board-dark.png" alt="Existan Kanban board" width="100%" />
-</picture>
-
-<p align="center"><em>One binary. Embedded UI. Bundled SQLite. Built-in MCP.</em></p>
-
-<details>
-<summary><strong>Agents · MCP modal</strong> &amp; light theme</summary>
-<br />
-<p align="center">
-<img src="docs/demo/existan-agents-mcp.png" alt="Agents modal with MCP config and onboarding prompt" width="80%" />
-</p>
-<p align="center">
-<img src="docs/demo/existan-board-light.png" alt="Existan board in light mode" width="80%" />
-</p>
-</details>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/demo/existan-board-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/demo/existan-board-light.png" />
+    <img src="docs/demo/existan-board-dark.png" alt="Existan Kanban board" width="100%" />
+  </picture>
+</div>
 
 ## Why Existan
 
-Humans and AI agents share one board cleanly.
+Running multiple AI agents alongside humans on a normal Kanban board quickly turns into race conditions, duplicate work, and a pile of glue scripts. Existan puts both on one self-hosted board backed by atomic SQLite card leases and a built-in Streamable HTTP MCP server. Everything compiles into a single binary — no external database to manage.
 
-Atomic SQLite card claims stop double-work. A Streamable HTTP MCP server ships at `POST /mcp`. There is no external database to run.
+## Highlights
 
-## Features
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>Atomic Claims &amp; Leases</h3>
+      <p><code>claim</code>, <code>release</code>, and <code>claim-next</code> run inside SQLite transactions so two agents never grab the same card. Live claim pills show who holds what in the UI.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>Built-in MCP Server</h3>
+      <p>Streamable HTTP at <code>POST /mcp</code> with 13 tools, scoped <code>existan_ag_</code> bearer tokens, and one-click <strong>Copy MCP config</strong> &amp; <strong>Copy Agent Prompt</strong> in the Agents modal.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>Single-Binary Board</h3>
+      <p>Embedded SolidJS UI, bundled SQLite WAL, Datadog-style <code>field:value</code> search, custom metadata, subtasks/dependencies, flow metrics, Argon2id auth/roles, HMAC webhooks, and WCAG 2.1 AA dark &amp; light themes.</p>
+    </td>
+  </tr>
+</table>
 
-| Area | Details |
-| --- | --- |
-| **Claims / leases** | Atomic `claim` · `release` · `claim-next` with live claim pills |
-| **MCP server** | 13 tools + one-click **Copy MCP config** & **Copy Agent Prompt** |
-| **Search** | Datadog-style `field:value` typeahead and badge filters |
-| **Metadata** | Install-level custom fields for projects and cards |
-| **Projects** | Per-user ordering, hide, and archive |
-| **Board** | Tags, assignees, subtasks, comments, dependencies |
-| **Metrics** | Throughput, cycle time, CFD-style summaries |
-| **Auth** | Argon2id, roles, invites · HMAC webhooks (`X-Existan-*`) |
-| **A11y** | WCAG 2.1 AA dark & light themes |
+## How It Works
+
+```mermaid
+flowchart LR
+  H["Humans<br/>(Browser)"] --> E["Existan<br/>Rust axum + SolidJS"]
+  A["AI Agents<br/>POST /mcp · Bearer"] --> E
+  E --> DB["SQLite WAL<br/>existan.db · Atomic Leases"]
+  E --> WH["HMAC Webhooks<br/>X-Existan-*"]
+```
+
+## Gallery
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/demo/existan-agents-mcp.png" alt="Agents modal with MCP config and agent prompt" width="100%" />
+      <p><sub><strong>Agents &amp; MCP Setup</strong> — create agents, copy MCP config, copy onboarding prompt</sub></p>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/demo/existan-board-light.png" alt="Existan board in light theme" width="100%" />
+      <p><sub><strong>Light Theme · WCAG 2.1 AA</strong> — the same board, tuned for daylight contrast</sub></p>
+    </td>
+  </tr>
+</table>
 
 ## Quick Start
 
 Requires [Rust](https://rustup.rs) and Node.js 20+.
 
 ```bash
-git clone https://github.com/YOUR_ORG/existan.git
+git clone https://github.com/jturlington/existan.git
 cd existan
 cd web && npm install && npm run build && cd ../server-rs
 cargo run --release
 ```
 
-Open **http://127.0.0.1:8765** — loopback runs as `local@existan.local` (admin) unless `EXISTAN_AUTH=1`.
+Open **http://127.0.0.1:8765** — on loopback you sign in as `local@existan.local` (admin) unless `EXISTAN_AUTH=1`.
 
 ```bash
 ./run.sh --no-pull          # Linux / macOS
@@ -77,12 +104,12 @@ Open **http://127.0.0.1:8765** — loopback runs as `local@existan.local` (admin
 docker compose up -d --build
 ```
 
-Docker data lives in `existan_data` → `/data/existan.db` (auth on by default).
+Docker stores data in the `existan_data` volume at `/data/existan.db` (auth on by default).
 
 ## Connect an AI Agent
 
-1. **Agents** → create an agent → copy the `existan_ag_…` token  
-2. Paste into your MCP client (or click **Copy MCP config**):
+1. Open **Agents**, create an agent, and copy the `existan_ag_…` token.
+2. Paste it into your MCP client — or click **Copy MCP config**:
 
 ```json
 {
@@ -97,29 +124,52 @@ Docker data lives in `existan_data` → `/data/existan.db` (auth on by default).
 }
 ```
 
-3. Optional: **Copy Agent Prompt** for claim etiquette and workflow notes
+3. Optional: click **Copy Agent Prompt** for claim etiquette and workflow notes.
 
 <details>
 <summary><strong>MCP tools (13)</strong></summary>
 
-`list_projects` · `list_columns` · `list_cards` · `get_card` · `create_card` · `update_card` · `move_card` · `add_comment` · `claim_card` · `release_card` · `claim_next_card` · `list_custom_fields` · `get_metrics`
+<br />
+
+| Tool | Purpose |
+| --- | --- |
+| `list_projects` | List projects |
+| `list_columns` | List columns for a project |
+| `list_cards` | List cards (optionally filtered) |
+| `get_card` | Fetch one card |
+| `create_card` | Create a card |
+| `update_card` | Update card fields |
+| `move_card` | Move a card between columns |
+| `add_comment` | Add a comment |
+| `claim_card` | Atomically claim a card lease |
+| `release_card` | Release a held lease |
+| `claim_next_card` | Claim the next available card |
+| `list_custom_fields` | List install-level custom fields |
+| `get_metrics` | Throughput / cycle-time style metrics |
+
+Full REST surface: [docs/agent-api.md](docs/agent-api.md).
 
 </details>
 
-Same bearer token works on `/api/*` — [docs/agent-api.md](docs/agent-api.md).
-
 ## Configuration
+
+<details>
+<summary><strong>Environment variables</strong></summary>
+
+<br />
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `EXISTAN_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` in Docker) |
 | `EXISTAN_PORT` | `8765` | HTTP port |
 | `EXISTAN_DB_PATH` | `existan.db` | SQLite path (`/data/existan.db` in Docker) |
-| `EXISTAN_AUTH` | *(auto)* | `1` force login · `0` force open · unset = auth off loopback |
+| `EXISTAN_AUTH` | *(auto)* | `1` force login · `0` force open · unset = auth off on loopback |
 | `EXISTAN_COOKIE_SECURE` | *(auto)* | `1` force Secure cookies (or `X-Forwarded-Proto: https`) |
 | `EXISTAN_WEB_DIST` | *(unset)* | Disk UI override; else embedded `web/dist` |
 | `NO_COLOR` | *(unset)* | Disable ANSI logs |
 | `FORCE_COLOR` | *(unset)* | Force ANSI logs |
+
+</details>
 
 ## Development
 
