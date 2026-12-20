@@ -19,6 +19,7 @@ import type {
   Project,
   StageType,
   UserRole,
+  PluginsStatus,
   WebhookDelivery,
   WebhookEvent,
 } from "./types";
@@ -1205,6 +1206,36 @@ export async function fetchAgents(): Promise<Agent[]> {
   }
   const data = (await resp.json()) as { agents?: Agent[] };
   return Array.isArray(data.agents) ? data.agents : [];
+}
+
+export async function fetchPlugins(): Promise<PluginsStatus> {
+  const resp = await apiFetch("/api/plugins");
+  if (!resp.ok) {
+    throw new Error(await readError(resp));
+  }
+  const data = (await resp.json()) as PluginsStatus;
+  return {
+    plugins_dir: data.plugins_dir ?? null,
+    http_allowlist: Array.isArray(data.http_allowlist)
+      ? data.http_allowlist
+      : [],
+    plugins: Array.isArray(data.plugins) ? data.plugins : [],
+  };
+}
+
+export async function reloadPlugins(): Promise<PluginsStatus> {
+  const resp = await apiFetch("/api/plugins/reload", { method: "POST" });
+  if (!resp.ok) {
+    throw new Error(await readError(resp));
+  }
+  const data = (await resp.json()) as PluginsStatus;
+  return {
+    plugins_dir: data.plugins_dir ?? null,
+    http_allowlist: Array.isArray(data.http_allowlist)
+      ? data.http_allowlist
+      : [],
+    plugins: Array.isArray(data.plugins) ? data.plugins : [],
+  };
 }
 
 export type CreateAgentResult = {

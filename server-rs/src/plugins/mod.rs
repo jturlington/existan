@@ -34,8 +34,8 @@ pub const PLUGIN_EXT_INSTRUCTION_LIMIT: u64 = 2_000_000;
 pub const PLUGIN_EXT_TIMEOUT_MS: u128 = 15_000;
 /// Max nested after-hook depth (plugin mutations scheduling further after_*).
 pub const MAX_AFTER_HOOK_DEPTH: u32 = 3;
-/// Cap recent runtime errors retained per plugin.
-pub const MAX_RECENT_ERRORS: usize = 32;
+/// Cap recent runtime errors retained per plugin (API returns these).
+pub const MAX_RECENT_ERRORS: usize = 20;
 /// Outbound HTTP response body cap for `existan.http.request`.
 pub const PLUGIN_HTTP_MAX_BODY_BYTES: usize = 256 * 1024;
 /// Outbound HTTP request timeout.
@@ -97,15 +97,37 @@ pub struct PluginReject {
     pub reason: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginErrorEntry {
+    pub timestamp: String,
+    pub context: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginMcpToolMeta {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginRouteMeta {
+    pub method: String,
+    pub path: String,
+    pub full_path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginMeta {
-    pub id: String,
-    pub filename: String,
+    pub name: String,
+    pub path: String,
+    pub status: String,
     pub hooks: Vec<String>,
-    pub mcp_tools: Vec<String>,
-    pub http_routes: Vec<String>,
+    pub mcp_tools: Vec<PluginMcpToolMeta>,
+    pub routes: Vec<PluginRouteMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub load_error: Option<String>,
-    pub recent_errors: Vec<String>,
+    pub recent_errors: Vec<PluginErrorEntry>,
 }
 
 #[derive(Clone)]
@@ -145,7 +167,7 @@ struct LoadedPlugin {
     mcp_tools: HashMap<String, RegisteredMcpTool>,
     http_routes: Vec<RegisteredHttpRoute>,
     load_error: Option<String>,
-    recent_errors: VecDeque<String>,
+    recent_errors: VecDeque<PluginErrorEntry>,
 }
 
 /// In-process Lua plugin registry.
@@ -278,10 +300,11 @@ impl PluginEngine {
                         "mcp_tool '{name}' already registered by another plugin; ignored"
                     );
                     emit_event("[PLUGIN]", format!("[{}] [error] {msg}", plugin.id));
-                    if plugin.recent_errors.len() >= MAX_RECENT_ERRORS {
-                        plugin.recent_errors.pop_front();
-                    }
-                    plugin.recent_errors.push_back(msg);
+                    push_plugin_error(
+                        &mut plugin.recent_errors,
+                        "mcp_tool",
+                        &msg,
+                    );
                 }
             }
         }
@@ -294,34 +317,28 @@ impl PluginEngine {
     }
 
     pub fn metadata(&self) -> Vec<PluginMeta> {
-        self.plugins
-            .iter()
-            .map(|p| PluginMeta {
-                id: p.id.clone(),
-                filename: p.filename.clone(),
-                hooks: {
-                    let mut keys: Vec<String> = p.hooks.keys().cloned().collect();
-                    keys.sort();
-                    keys
-                },
-                mcp_tools: {
-                    let mut keys: Vec<String> = p.mcp_tools.keys().cloned().collect();
-                    keys.sort();
-                    keys
-                },
-                http_routes: {
-                    let mut keys: Vec<String> = p
-                        .http_routes
-                        .iter()
-                        .map(|r| format!("{} {}", r.method, r.path))
-                        .collect();
-                    keys.sort();
-                    keys
-                },
-                load_error: p.load_error.clone(),
-                recent_errors: p.recent_errors.iter().cloned().collect(),
-            })
-            .collect()
+        self.plugins.iter().map(|p| plugin_to_meta(p)).collect()
+    }
+
+    /// Atomically replace the engine contents by reloading `plugins_dir`.
+    pub fn reload(engine: &SharedPluginEngine, db: SharedDb) -> Result<Vec<PluginMeta>, String> {
+        let dir = {
+            let guard = engine
+                .lock()
+                .map_err(|_| "Plugin engine lock poisoned.".to_string())?;
+            guard.plugins_dir.clone()
+        };
+        let loaded = Self::load_from_dir(&dir, Some(db), Some(engine.clone()));
+        let meta = loaded.metadata();
+        let mut guard = engine
+            .lock()
+            .map_err(|_| "Plugin engine lock poisoned.".to_string())?;
+        *guard = loaded;
+        Ok(meta)
+    }
+
+    pub fn plugins_dir_display(&self) -> String {
+        self.plugins_dir.display().to_string()
     }
 
     /// MCP tool definitions contributed by plugins (excludes built-ins).
@@ -466,15 +483,16 @@ impl PluginEngine {
     }
 
     pub fn record_error(&mut self, plugin_id: &str, message: &str) {
+        self.record_error_ctx(plugin_id, "runtime", message);
+    }
+
+    pub fn record_error_ctx(&mut self, plugin_id: &str, context: &str, message: &str) {
         emit_event(
             "[PLUGIN]",
-            format!("[{plugin_id}] [error] {message}"),
+            format!("[{plugin_id}] [error] [{context}] {message}"),
         );
         if let Some(p) = self.plugins.iter_mut().find(|p| p.id == plugin_id) {
-            if p.recent_errors.len() >= MAX_RECENT_ERRORS {
-                p.recent_errors.pop_front();
-            }
-            p.recent_errors.push_back(message.to_string());
+            push_plugin_error(&mut p.recent_errors, context, message);
         }
     }
 
@@ -729,7 +747,8 @@ fn load_plugin_file(
     let mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>> = Arc::new(Mutex::new(Vec::new()));
-    let load_warnings: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let load_warnings: Arc<Mutex<VecDeque<PluginErrorEntry>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
     if let Err(e) = install_existan_api(
         &lua,
@@ -998,6 +1017,91 @@ pub(crate) fn normalize_plugin_route_path(path: &str) -> Result<String, String> 
 
 pub(crate) fn is_builtin_mcp_tool(name: &str) -> bool {
     BUILTIN_MCP_TOOL_NAMES.contains(&name)
+}
+
+pub(crate) fn push_plugin_error(
+    errors: &mut VecDeque<PluginErrorEntry>,
+    context: &str,
+    message: &str,
+) {
+    if errors.len() >= MAX_RECENT_ERRORS {
+        errors.pop_front();
+    }
+    errors.push_back(PluginErrorEntry {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        context: context.to_string(),
+        message: message.to_string(),
+    });
+}
+
+fn plugin_to_meta(p: &LoadedPlugin) -> PluginMeta {
+    let mut hooks: Vec<String> = p.hooks.keys().cloned().collect();
+    hooks.sort();
+
+    let mut mcp_tools: Vec<PluginMcpToolMeta> = p
+        .mcp_tools
+        .values()
+        .map(|t| PluginMcpToolMeta {
+            name: t.spec.name.clone(),
+            description: t.spec.description.clone(),
+        })
+        .collect();
+    mcp_tools.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut routes: Vec<PluginRouteMeta> = p
+        .http_routes
+        .iter()
+        .map(|r| PluginRouteMeta {
+            method: r.method.clone(),
+            path: r.path.clone(),
+            full_path: format!("/api/plugins/{}/{}", p.id, r.path.trim_start_matches('/')),
+        })
+        .collect();
+    routes.sort_by(|a, b| (&a.method, &a.path).cmp(&(&b.method, &b.path)));
+
+    // Normalize root route full_path (avoid trailing slash duplication).
+    for route in &mut routes {
+        if route.path == "/" {
+            route.full_path = format!("/api/plugins/{}", p.id);
+        }
+    }
+
+    PluginMeta {
+        name: p.id.clone(),
+        path: p.filename.clone(),
+        status: if p.load_error.is_some() {
+            "error".into()
+        } else {
+            "loaded".into()
+        },
+        hooks,
+        mcp_tools,
+        routes,
+        load_error: p.load_error.clone(),
+        recent_errors: p.recent_errors.iter().cloned().collect(),
+    }
+}
+
+/// Parse `EXISTAN_PLUGIN_HTTP_ALLOWLIST` into host entries (empty = disabled).
+pub fn http_allowlist_from_env() -> Vec<String> {
+    match std::env::var("EXISTAN_PLUGIN_HTTP_ALLOWLIST") {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Full `GET /api/plugins` payload.
+pub fn plugins_status_json(engine: &PluginEngine) -> Value {
+    let dir = engine.plugins_dir_display();
+    json!({
+        "plugins_dir": dir,
+        "http_allowlist": http_allowlist_from_env(),
+        "plugins": engine.metadata(),
+    })
 }
 
 pub(crate) fn json_to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {

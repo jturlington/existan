@@ -44,6 +44,7 @@ import {
   fetchAuthStatus,
   fetchProjectMetrics,
   fetchProjectTags,
+  fetchPlugins,
   fetchProjects,
   login,
   logout,
@@ -53,6 +54,7 @@ import {
   patchCustomField,
   patchProject,
   patchProjectPreferences,
+  reloadPlugins,
   reorderBoardColumns,
   reorderCustomFields,
   releaseCard,
@@ -65,6 +67,10 @@ import {
   type AdminUser,
   type AuthUser,
 } from "./api";
+import {
+  PluginsModalBody,
+  pluginsBadgeCounts,
+} from "./PluginsModal";
 import { CfdChart } from "./CfdChart";
 import {
   BoardSearchBar,
@@ -118,6 +124,7 @@ import {
   type CustomFieldType,
   type DependencyRelation,
   type FlowMetrics,
+  type PluginsStatus,
   type Project,
   type StageType,
   type UserRole,
@@ -477,6 +484,14 @@ export function App() {
   const [theme, setTheme] = createSignal<ColorTheme>(readStoredTheme());
   const [boardView, setBoardView] = createSignal<BoardView>("board");
   const [columnsModalOpen, setColumnsModalOpen] = createSignal(false);
+  const [pluginsModalOpen, setPluginsModalOpen] = createSignal(false);
+  const [pluginsStatus, setPluginsStatus] = createSignal<PluginsStatus | null>(
+    null,
+  );
+  const [pluginsLoading, setPluginsLoading] = createSignal(false);
+  const [pluginsReloading, setPluginsReloading] = createSignal(false);
+  const [pluginsError, setPluginsError] = createSignal("");
+  const [pluginsInfo, setPluginsInfo] = createSignal("");
   const [columnDrafts, setColumnDrafts] = createSignal<ColumnDraft[]>([]);
   const [columnsBusy, setColumnsBusy] = createSignal(false);
   const [columnsError, setColumnsError] = createSignal("");
@@ -558,8 +573,11 @@ export function App() {
   let passwordDialogRef: HTMLDialogElement | undefined;
   let usersDialogRef: HTMLDialogElement | undefined;
   let customFieldsDialogRef: HTMLDialogElement | undefined;
+  let pluginsDialogRef: HTMLDialogElement | undefined;
+  let pluginsButtonRef: HTMLButtonElement | undefined;
 
   const isAdmin = () => user()?.role === "admin";
+  const pluginsBadge = () => pluginsBadgeCounts(pluginsStatus());
 
   const activeCardFields = () =>
     customFields().filter(
@@ -926,6 +944,7 @@ export function App() {
     setSettingsConfirmDelete(false);
     setAgentsModalOpen(false);
     setColumnsModalOpen(false);
+    setPluginsModalOpen(false);
     setBoardView("board");
     setMetrics(null);
     setMetricsError("");
@@ -935,6 +954,9 @@ export function App() {
     setAgents([]);
     setAgentsError("");
     setAgentsInfo("");
+    setPluginsStatus(null);
+    setPluginsError("");
+    setPluginsInfo("");
     setCreatedToken("");
     setCreatedWebhookSecret("");
     setAgentWebhookUrl("");
@@ -951,6 +973,7 @@ export function App() {
     setError("");
     try {
       void loadCustomFields(true);
+      void loadPluginsStatus({ quiet: true });
       const list = await fetchProjects();
       if (generation !== loadGeneration) return;
       setProjects(list);
@@ -1737,6 +1760,70 @@ export function App() {
   function openAgentsFromAccountMenu() {
     closeAccountMenu();
     openAgentsModal();
+  }
+
+  async function loadPluginsStatus(opts?: { quiet?: boolean }) {
+    if (!opts?.quiet) setPluginsLoading(true);
+    try {
+      const status = await fetchPlugins();
+      setPluginsStatus(status);
+      if (!opts?.quiet) setPluginsError("");
+    } catch (err) {
+      if (!opts?.quiet) {
+        setPluginsError(
+          err instanceof Error ? err.message : "Failed to load plugins.",
+        );
+      }
+    } finally {
+      if (!opts?.quiet) setPluginsLoading(false);
+    }
+  }
+
+  function openPluginsModal() {
+    setPluginsError("");
+    setPluginsInfo("");
+    clearError();
+    setPluginsModalOpen(true);
+    void loadPluginsStatus();
+  }
+
+  function closePluginsModal() {
+    if (pluginsReloading()) return;
+    setPluginsModalOpen(false);
+    setPluginsError("");
+    setPluginsInfo("");
+    if (pluginsDialogRef?.open) pluginsDialogRef.close();
+    queueMicrotask(() => pluginsButtonRef?.focus());
+  }
+
+  function onPluginsDialogClose() {
+    if (pluginsReloading()) return;
+    setPluginsModalOpen(false);
+    queueMicrotask(() => pluginsButtonRef?.focus());
+  }
+
+  async function onReloadPlugins() {
+    if (!isAdmin() || pluginsReloading()) return;
+    setPluginsReloading(true);
+    setPluginsError("");
+    setPluginsInfo("");
+    try {
+      const status = await reloadPlugins();
+      setPluginsStatus(status);
+      const loaded = status.plugins.filter((p) => p.status === "loaded").length;
+      const errored = status.plugins.filter((p) => p.status === "error").length;
+      setPluginsInfo(
+        errored > 0
+          ? `Reloaded ${status.plugins.length} plugin(s): ${loaded} loaded, ${errored} with load errors.`
+          : `Reloaded ${status.plugins.length} plugin(s).`,
+      );
+    } catch (err) {
+      setPluginsError(
+        err instanceof Error ? err.message : "Failed to reload plugins.",
+      );
+    } finally {
+      setPluginsReloading(false);
+    }
   }
 
   function openPasswordFromAccountMenu() {
@@ -2946,6 +3033,16 @@ export function App() {
   });
 
   createEffect(() => {
+    const el = pluginsDialogRef;
+    if (!el) return;
+    if (pluginsModalOpen()) {
+      if (!el.open) el.showModal();
+    } else if (el.open) {
+      el.close();
+    }
+  });
+
+  createEffect(() => {
     const el = columnsDialogRef;
     if (!el) return;
     if (columnsModalOpen()) {
@@ -4005,6 +4102,32 @@ export function App() {
                 </div>
                 <div class="relative ml-auto flex flex-wrap items-center justify-end gap-1.5">
                   <button
+                    ref={pluginsButtonRef}
+                    type="button"
+                    class="icon-btn topbar-control relative inline-flex items-center gap-1.5 rounded-md border border-[color:var(--color-border)] bg-[color:var(--color-card)] px-2.5 py-1.5 text-sm font-medium text-[color:var(--color-ink)] transition hover:bg-[color:var(--color-mist)]"
+                    onClick={openPluginsModal}
+                    aria-haspopup="dialog"
+                    aria-expanded={pluginsModalOpen() ? "true" : "false"}
+                    title="Plugins"
+                  >
+                    Plugins
+                    <Show when={pluginsBadge().loaded > 0}>
+                      <span
+                        class="inline-flex min-w-[1.15rem] items-center justify-center rounded bg-[color:var(--color-mist)] px-1 text-[0.7rem] font-semibold leading-4 text-[color:var(--color-ink)]"
+                        aria-label={`${pluginsBadge().loaded} plugins loaded`}
+                      >
+                        {pluginsBadge().loaded}
+                      </span>
+                    </Show>
+                    <Show when={pluginsBadge().hasError}>
+                      <span
+                        class="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-[color:var(--color-danger)]"
+                        aria-label="Plugin errors detected"
+                        title="Plugin errors detected"
+                      />
+                    </Show>
+                  </button>
+                  <button
                     type="button"
                     class="icon-btn topbar-control inline-flex items-center rounded-md border border-[color:var(--color-border)] bg-[color:var(--color-card)] px-2.5 py-1.5 text-sm font-medium text-[color:var(--color-ink)] transition hover:bg-[color:var(--color-mist)]"
                     onClick={toggleTheme}
@@ -4930,6 +5053,35 @@ export function App() {
             members and admins can edit shared project settings.
           </p>
         </Show>
+      </dialog>
+
+      <dialog
+        ref={pluginsDialogRef}
+        class="modal-dialog modal-dialog-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="plugins-modal-title"
+        closedby="any"
+        onCancel={(e) => {
+          if (pluginsReloading()) e.preventDefault();
+        }}
+        onClose={onPluginsDialogClose}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) closePluginsModal();
+        }}
+      >
+        <PluginsModalBody
+          status={pluginsStatus()}
+          loading={pluginsLoading()}
+          reloading={pluginsReloading()}
+          error={pluginsError()}
+          info={pluginsInfo()}
+          isAdmin={isAdmin()}
+          primaryBtnClass={primaryBtnClass}
+          secondaryBtnClass={secondaryBtnClass}
+          onReload={() => void onReloadPlugins()}
+          onClose={closePluginsModal}
+        />
       </dialog>
 
       <dialog

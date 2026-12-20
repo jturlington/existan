@@ -6,9 +6,10 @@ use super::context::{
 };
 use super::{
     is_builtin_mcp_tool, json_to_lua, known_events, lua_to_json_full, normalize_plugin_route_path,
-    schedule_after_from_mutation, with_paused_guards, McpToolSpec, RegisteredHttpRoute,
-    RegisteredMcpTool, SharedDb, SharedPluginEngine, EVENT_AFTER_CARD_MOVE,
-    EVENT_AFTER_COMMENT_CREATE, PLUGIN_HTTP_MAX_BODY_BYTES, PLUGIN_HTTP_TIMEOUT_SECS,
+    push_plugin_error, schedule_after_from_mutation, with_paused_guards, McpToolSpec,
+    PluginErrorEntry, RegisteredHttpRoute, RegisteredMcpTool, SharedDb, SharedPluginEngine,
+    EVENT_AFTER_CARD_MOVE, EVENT_AFTER_COMMENT_CREATE, PLUGIN_HTTP_MAX_BODY_BYTES,
+    PLUGIN_HTTP_TIMEOUT_SECS,
 };
 use crate::console::emit_event;
 use crate::db::Db;
@@ -25,7 +26,7 @@ pub fn install_existan_api(
     hooks: Arc<Mutex<HashMap<String, Vec<Function>>>>,
     mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>>,
     http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>>,
-    load_warnings: Arc<Mutex<VecDeque<String>>>,
+    load_warnings: Arc<Mutex<VecDeque<PluginErrorEntry>>>,
     db: Option<SharedDb>,
     _engine: Option<SharedPluginEngine>,
 ) -> mlua::Result<()> {
@@ -119,7 +120,7 @@ fn install_mcp_tool_api(
     existan: &Table,
     plugin_id: &str,
     mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>>,
-    load_warnings: Arc<Mutex<VecDeque<String>>>,
+    load_warnings: Arc<Mutex<VecDeque<PluginErrorEntry>>>,
 ) -> mlua::Result<()> {
     let plugin_id = plugin_id.to_string();
     let mcp_tool = lua.create_function(move |lua, (spec, handler): (Table, Function)| {
@@ -142,7 +143,7 @@ fn install_mcp_tool_api(
             );
             emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
             if let Ok(mut w) = load_warnings.lock() {
-                w.push_back(msg);
+                push_plugin_error(&mut w, "mcp_tool", &msg);
             }
             return Ok(());
         }
@@ -154,7 +155,7 @@ fn install_mcp_tool_api(
             let msg = format!("mcp_tool '{name}' already registered; ignoring duplicate");
             emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
             if let Ok(mut w) = load_warnings.lock() {
-                w.push_back(msg);
+                push_plugin_error(&mut w, "mcp_tool", &msg);
             }
             return Ok(());
         }
@@ -180,7 +181,7 @@ fn install_route_api(
     existan: &Table,
     plugin_id: &str,
     http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>>,
-    load_warnings: Arc<Mutex<VecDeque<String>>>,
+    load_warnings: Arc<Mutex<VecDeque<PluginErrorEntry>>>,
 ) -> mlua::Result<()> {
     let plugin_id = plugin_id.to_string();
     let route_fn = lua.create_function(move |_lua, (method, path, handler): (String, String, Function)| {
@@ -204,7 +205,7 @@ fn install_route_api(
             let msg = format!("route {method} {path} already registered; ignoring duplicate");
             emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
             if let Ok(mut w) = load_warnings.lock() {
-                w.push_back(msg);
+                push_plugin_error(&mut w, "route", &msg);
             }
             return Ok(());
         }

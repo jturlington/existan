@@ -464,11 +464,11 @@ end)
     assert_eq!(body["card"]["title"], "Still created");
 
     let meta = plugins.lock().unwrap().metadata();
-    let boom = meta.iter().find(|m| m.id == "boom").expect("boom plugin");
+    let boom = meta.iter().find(|m| m.name == "boom").expect("boom plugin");
     assert!(
         boom.recent_errors
             .iter()
-            .any(|e| e.contains("intentional after-hook failure")),
+            .any(|e| e.message.contains("intentional after-hook failure")),
         "expected recorded error, got {:?}",
         boom.recent_errors
     );

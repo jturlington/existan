@@ -140,6 +140,8 @@ fn api_router() -> Router<AppState> {
             "/custom-fields/{id}",
             patch(patch_custom_field).delete(delete_custom_field),
         )
+        .route("/plugins", get(list_plugins))
+        .route("/plugins/reload", post(reload_plugins))
         .route(
             "/plugins/{plugin}/{*path}",
             any(plugin_http_route),
@@ -626,6 +628,45 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "engine": "rust-sqlite",
         "journal_mode": journal,
     }))
+}
+
+/// GET /api/plugins — plugin registry status (any authenticated actor).
+async fn list_plugins(
+    State(state): State<AppState>,
+    AuthActor(_actor): AuthActor,
+) -> Result<impl IntoResponse, ApiError> {
+    let guard = state
+        .plugins
+        .lock()
+        .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+    Ok(Json(crate::plugins::plugins_status_json(&guard)))
+}
+
+/// POST /api/plugins/reload — hot-reload Lua plugins (admin user only).
+async fn reload_plugins(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin_user(&actor)?;
+    emit_event(
+        "[PLUGIN]",
+        format!(
+            "reload requested by {}",
+            actor_label(&actor.actor_type, &actor.name)
+        ),
+    );
+    let meta = PluginEngine::reload(&state.plugins, state.db.clone())
+        .map_err(|e| ApiError(DbError::BadRequest(e)))?;
+    let guard = state
+        .plugins
+        .lock()
+        .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+    let mut payload = crate::plugins::plugins_status_json(&guard);
+    // Ensure response reflects the just-reloaded metadata even if lock races.
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("plugins".into(), serde_json::to_value(meta).unwrap_or(json!([])));
+    }
+    Ok(Json(payload))
 }
 
 async fn plugin_http_route_root(

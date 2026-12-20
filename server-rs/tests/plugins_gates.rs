@@ -565,7 +565,7 @@ end)
     let engine = PluginEngine::load_from_dir_no_db(dir.path());
     assert_eq!(engine.loaded_ok_count(), 2);
     let meta = engine.metadata();
-    assert!(meta.iter().any(|m| m.id == "01_broken" && m.load_error.is_some()));
+    assert!(meta.iter().any(|m| m.name == "01_broken" && m.load_error.is_some()));
 
     // Sandbox probe via eval helper
     assert!(existan::plugins::eval_sandbox_snippet("return io").unwrap().is_null());
