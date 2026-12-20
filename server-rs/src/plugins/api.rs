@@ -14,7 +14,7 @@ use super::{
 use crate::console::emit_event;
 use crate::db::Db;
 use crate::models::CardWriteBody;
-use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue};
+use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value as LuaValue};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,19 @@ pub fn install_existan_api(
 
     // existan.http.request (always available; gated by allowlist at call time)
     install_http_api(lua, &existan)?;
+
+    // existan.array(t?) — mark a table as a JSON array (empty tables serialize as [])
+    {
+        let array_fn = lua.create_function(|lua, t: Option<Table>| {
+            let table = match t {
+                Some(existing) => existing,
+                None => lua.create_table()?,
+            };
+            table.set_metatable(Some(lua.array_metatable()))?;
+            Ok(table)
+        })?;
+        existan.set("array", array_fn)?;
+    }
 
     if let Some(db) = db {
         install_cards_api(lua, &existan, plugin_id, db.clone())?;

@@ -150,6 +150,18 @@ local res, err = existan.http.request({
 
 Requires `EXISTAN_PLUGIN_HTTP_ALLOWLIST`. Timeout 5s; response body capped at 256 KB.
 
+## JSON arrays — `existan.array(t?)`
+
+Empty Lua tables serialize as JSON objects `{}` by default. Mark list values with `existan.array` so HTTP/MCP responses emit proper JSON arrays (`[]` when empty):
+
+```lua
+return {
+  events = existan.array(events),           -- [] when empty
+  items = existan.array({ a, b, c }),
+  empty = existan.array(),                  -- creates []
+}
+```
+
 ## Logging — `existan.log`
 
 ```lua

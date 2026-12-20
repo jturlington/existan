@@ -69,11 +69,12 @@ local function summarize(project_id)
     end
   end
 
+  -- Mark list fields as JSON arrays so empty results serialize as [] not {}.
   return {
     project_id = project_id,
-    in_progress = in_progress,
-    blocked = blocked,
-    done = done,
+    in_progress = existan.array(in_progress),
+    blocked = existan.array(blocked),
+    done = existan.array(done),
     counts = {
       in_progress = #in_progress,
       blocked = #blocked,

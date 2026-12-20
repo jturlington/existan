@@ -4249,24 +4249,25 @@ export function App() {
                 {statusMessage()}
               </div>
 
-              <Show when={error()}>
-                <p
-                  class="mb-4 rounded-lg border border-[color:var(--color-danger)] bg-[color:var(--color-danger-bg)] px-3 py-2.5 text-sm text-[color:var(--color-danger)]"
-                  role="alert"
-                  aria-live="assertive"
-                >
-                  {error()}
-                </p>
-              </Show>
-
               <main
                 id="board"
+                class="board-workspace"
                 tabindex="-1"
                 aria-busy={loading() || refreshing() ? "true" : "false"}
               >
+                <Show when={error()}>
+                  <p
+                    class="board-error-banner"
+                    role="alert"
+                    aria-live="assertive"
+                  >
+                    {error()}
+                  </p>
+                </Show>
+
                 <Show when={boardView() === "board"}>
                   <div
-                    class="board-filter-bar mb-4"
+                    class="board-filter-bar"
                     role="search"
                     aria-label="Board search"
                   >

@@ -79,7 +79,8 @@ existan.route("GET", "/recent", function(req)
     status = 200,
     body = {
       count = #out,
-      events = out,
+      -- Mark as JSON array so empty results serialize as [] not {}.
+      events = existan.array(out),
     },
   }
 end)

@@ -445,6 +445,27 @@ async fn example_auto_triage() {
 }
 
 #[tokio::test]
+async fn example_audit_trail_kv_empty_events_are_json_array() {
+    let router = router_with_example("audit-trail-kv.lua");
+    let (router, _project_id, _todo, _active, _done) = board_fixture(router).await;
+
+    let (status, body) = json_request(
+        router,
+        "GET",
+        "/api/plugins/audit-trail-kv/recent",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 0);
+    assert!(
+        body["events"].is_array(),
+        "empty events must be [] not {{}}, got {body}"
+    );
+    assert_eq!(body["events"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn example_audit_trail_kv() {
     let router = router_with_example("audit-trail-kv.lua");
     let (router, project_id, todo, active, _done) = board_fixture(router).await;
@@ -491,6 +512,36 @@ async fn example_audit_trail_kv() {
         events.iter().any(|e| e["type"] == "claim" && e["actor"] == "AuditBot"),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn example_standup_empty_lists_are_json_arrays() {
+    let router = router_with_example("standup-mcp.lua");
+    let (router, project_id, _todo, _active, _done) = board_fixture(router).await;
+
+    let (status, body) = json_request(
+        router,
+        "GET",
+        &format!("/api/plugins/standup-mcp/summary?project_id={project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["in_progress"].is_array(),
+        "empty in_progress must be [] not {{}}, got {body}"
+    );
+    assert!(
+        body["blocked"].is_array(),
+        "empty blocked must be [] not {{}}, got {body}"
+    );
+    assert!(
+        body["done"].is_array(),
+        "empty done must be [] not {{}}, got {body}"
+    );
+    assert_eq!(body["in_progress"].as_array().unwrap().len(), 0);
+    assert_eq!(body["blocked"].as_array().unwrap().len(), 0);
+    assert_eq!(body["done"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
