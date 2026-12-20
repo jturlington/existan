@@ -302,13 +302,12 @@ fn mcp_claim_next_respecting_plugins(
     let candidates =
         with_db_mcp(state, |db| db.list_claimable_cards(project_id, column_id, work_type))?;
     for candidate in candidates {
-        let allowed = with_db_mcp(state, |db| {
-            match check_before_card_claim(&state.plugins, db, actor, &candidate) {
-                Ok(()) => Ok(true),
-                Err(DbError::PluginRejected { .. }) => Ok(false),
-                Err(e) => Err(e),
-            }
-        })?;
+        let allowed = match check_before_card_claim(&state.plugins, &state.db, actor, &candidate)
+        {
+            Ok(()) => true,
+            Err(DbError::PluginRejected { .. }) => false,
+            Err(e) => return Err(e),
+        };
         if !allowed {
             continue;
         }
@@ -382,9 +381,7 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid create_card arguments: {e}"))
             })?;
-            with_db_mcp(state, |db| {
-                check_before_card_create(&state.plugins, db, actor, &body)
-            })?;
+            check_before_card_create(&state.plugins, &state.db, actor, &body)?;
             let card = with_db_mcp(state, |db| db.create_card_as(&body, actor))?;
             if let Ok(ctx) = with_db_mcp(state, |db| {
                 let project = db.get_project(card.project_id.unwrap_or(0))?;
@@ -417,9 +414,7 @@ fn dispatch_tool(
                 DbError::BadRequest(format!("Invalid update_card arguments: {e}"))
             })?;
             let before = with_db_mcp(state, |db| db.get_card(card_id))?;
-            with_db_mcp(state, |db| {
-                check_before_card_move(&state.plugins, db, actor, card_id, &body)
-            })?;
+            check_before_card_move(&state.plugins, &state.db, actor, card_id, &body)?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
             if before.column_id != card.column_id {
                 if let Ok(ctx) = with_db_mcp(state, |db| {
@@ -449,9 +444,7 @@ fn dispatch_tool(
                 ..Default::default()
             };
             let before = with_db_mcp(state, |db| db.get_card(card_id))?;
-            with_db_mcp(state, |db| {
-                check_before_card_move(&state.plugins, db, actor, card_id, &body)
-            })?;
+            check_before_card_move(&state.plugins, &state.db, actor, card_id, &body)?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
             if before.column_id != card.column_id {
                 if let Ok(ctx) = with_db_mcp(state, |db| {
@@ -492,10 +485,8 @@ fn dispatch_tool(
             }
             let card_id = require_i64(&args, "card_id")?;
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
-            with_db_mcp(state, |db| {
-                let card = db.get_card(card_id)?;
-                check_before_card_claim(&state.plugins, db, actor, &card)
-            })?;
+            let card = with_db_mcp(state, |db| db.get_card(card_id))?;
+            check_before_card_claim(&state.plugins, &state.db, actor, &card)?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
             if let Ok(ctx) = with_db_mcp(state, |db| {

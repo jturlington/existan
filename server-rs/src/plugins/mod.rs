@@ -1142,14 +1142,24 @@ where
     f(&guard)
 }
 
+fn lock_shared_db(db: &SharedDb) -> Result<std::sync::MutexGuard<'_, Db>, DbError> {
+    db.lock()
+        .map_err(|_| DbError::BadRequest("Database lock poisoned.".into()))
+}
+
+/// Build create-gate context under the DB lock, then run Lua gates with the lock
+/// released so plugins can safely call `existan.cards.*` / `projects.*`.
 pub fn check_before_card_create(
     engine: &SharedPluginEngine,
-    db: &Db,
+    db: &SharedDb,
     actor: &crate::models::RequestActor,
     body: &CardWriteBody,
 ) -> Result<(), DbError> {
-    let (project, to_column) = resolve_create_column(db, body)?;
-    let ctx = build_create_ctx(db, actor, &project, body, &to_column);
+    let ctx = {
+        let db = lock_shared_db(db)?;
+        let (project, to_column) = resolve_create_column(&db, body)?;
+        build_create_ctx(&db, actor, &project, body, &to_column)
+    };
     with_plugins(engine, |plugins| {
         plugins
             .run_gates(EVENT_BEFORE_CARD_CREATE, &ctx)
@@ -1157,48 +1167,52 @@ pub fn check_before_card_create(
     })
 }
 
+/// Build move-gate context under the DB lock, then run Lua gates unlocked.
 pub fn check_before_card_move(
     engine: &SharedPluginEngine,
-    db: &Db,
+    db: &SharedDb,
     actor: &crate::models::RequestActor,
     card_id: i64,
     body: &CardWriteBody,
 ) -> Result<(), DbError> {
-    let existing = db.get_card(card_id)?;
-    let project_id = existing
-        .project_id
-        .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
-    let project = db.get_project(project_id)?;
+    let ctx = {
+        let db = lock_shared_db(db)?;
+        let existing = db.get_card(card_id)?;
+        let project_id = existing
+            .project_id
+            .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
+        let project = db.get_project(project_id)?;
 
-    let from_col_id = existing
-        .column_id
-        .clone()
-        .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
-    let from_column = db.get_column(&from_col_id)?;
+        let from_col_id = existing
+            .column_id
+            .clone()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let from_column = db.get_column(&from_col_id)?;
 
-    let to_column = if let Some(ref cid) = body.column_id {
-        let col = db.get_column(cid)?;
-        if col.project_id != project_id {
-            return Err(DbError::BadRequest(
-                "column_id does not belong to project.".into(),
-            ));
+        let to_column = if let Some(ref cid) = body.column_id {
+            let col = db.get_column(cid)?;
+            if col.project_id != project_id {
+                return Err(DbError::BadRequest(
+                    "column_id does not belong to project.".into(),
+                ));
+            }
+            col
+        } else if let Some(ref status) = body.status {
+            let status = status.trim();
+            if !matches!(status, "todo" | "in_progress" | "done") {
+                return Err(DbError::BadRequest("Invalid status.".into()));
+            }
+            db.column_for_status(project_id, status)?
+        } else {
+            return Ok(());
+        };
+
+        if to_column.id == from_column.id {
+            return Ok(());
         }
-        col
-    } else if let Some(ref status) = body.status {
-        let status = status.trim();
-        if !matches!(status, "todo" | "in_progress" | "done") {
-            return Err(DbError::BadRequest("Invalid status.".into()));
-        }
-        db.column_for_status(project_id, status)?
-    } else {
-        return Ok(());
+
+        build_move_ctx(&db, actor, &project, &existing, &from_column, &to_column)
     };
-
-    if to_column.id == from_column.id {
-        return Ok(());
-    }
-
-    let ctx = build_move_ctx(db, actor, &project, &existing, &from_column, &to_column);
     with_plugins(engine, |plugins| {
         plugins
             .run_gates(EVENT_BEFORE_CARD_MOVE, &ctx)
@@ -1206,22 +1220,26 @@ pub fn check_before_card_move(
     })
 }
 
+/// Build claim-gate context under the DB lock, then run Lua gates unlocked.
 pub fn check_before_card_claim(
     engine: &SharedPluginEngine,
-    db: &Db,
+    db: &SharedDb,
     actor: &crate::models::RequestActor,
     card: &crate::models::Card,
 ) -> Result<(), DbError> {
-    let project_id = card
-        .project_id
-        .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
-    let project = db.get_project(project_id)?;
-    let col_id = card
-        .column_id
-        .as_deref()
-        .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
-    let column = db.get_column(col_id)?;
-    let ctx = build_claim_ctx(db, actor, &project, card, &column);
+    let ctx = {
+        let db = lock_shared_db(db)?;
+        let project_id = card
+            .project_id
+            .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
+        let project = db.get_project(project_id)?;
+        let col_id = card
+            .column_id
+            .as_deref()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let column = db.get_column(col_id)?;
+        build_claim_ctx(&db, actor, &project, card, &column)
+    };
     with_plugins(engine, |plugins| {
         plugins
             .run_gates(EVENT_BEFORE_CARD_CLAIM, &ctx)

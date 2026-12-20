@@ -298,13 +298,12 @@ fn claim_next_respecting_plugins(
         db.list_claimable_cards(project_id, column_id, work_type)
     })?;
     for candidate in candidates {
-        let allowed = with_db(state, |db| {
-            match check_before_card_claim(&state.plugins, db, actor, &candidate) {
-                Ok(()) => Ok(true),
-                Err(DbError::PluginRejected { .. }) => Ok(false),
-                Err(e) => Err(e),
-            }
-        })?;
+        let allowed = match check_before_card_claim(&state.plugins, &state.db, actor, &candidate)
+        {
+            Ok(()) => true,
+            Err(DbError::PluginRejected { .. }) => false,
+            Err(e) => return Err(ApiError::from(e)),
+        };
         if !allowed {
             continue;
         }
@@ -1580,9 +1579,8 @@ async fn create_card(
     Json(body): Json<CardWriteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
-    with_db(&state, |db| {
-        check_before_card_create(&state.plugins, db, &actor, &body)
-    })?;
+    check_before_card_create(&state.plugins, &state.db, &actor, &body)
+        .map_err(ApiError::from)?;
     let card = with_db(&state, |db| db.create_card_as(&body, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1621,9 +1619,8 @@ async fn patch_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
-    with_db(&state, |db| {
-        check_before_card_move(&state.plugins, db, &actor, id, &body)
-    })?;
+    check_before_card_move(&state.plugins, &state.db, &actor, id, &body)
+        .map_err(ApiError::from)?;
     let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
     let from_column = before
@@ -1713,10 +1710,9 @@ async fn claim_card(
     }
     let ttl = clamp_claim_ttl(body.ok().and_then(|Json(b)| b.ttl_seconds));
     let who = actor_label(&actor.actor_type, &actor.name);
-    with_db(&state, |db| {
-        let card = db.get_card(id)?;
-        check_before_card_claim(&state.plugins, db, &actor, &card)
-    })?;
+    let card = with_db(&state, |db| db.get_card(id))?;
+    check_before_card_claim(&state.plugins, &state.db, &actor, &card)
+        .map_err(ApiError::from)?;
     match with_db(&state, |db| db.claim_card(id, &actor, ttl)) {
         Ok((card, renewed)) => {
             let key = card.display_key.as_deref().unwrap_or("?");

@@ -66,12 +66,23 @@ Run **after** the DB transaction commits. Errors are logged only.
 ```lua
 ctx.actor   -- { id, email, name, role, is_agent }
 ctx.project -- { id, name, key }
-ctx.card    -- { id, key, title, description, column_id, tags[{id,name,color_hex}],
+ctx.card    -- { id, key, title, description, card_type, column_id,
+            --   assignee_id, estimate, tags[{id,name,color_hex}],
             --   metadata, subtasks[{id,title,done}], open_subtasks_count,
-            --   claimed_by, lease_expires_at, status, is_blocked, ... }
+            --   blocked_by_open_count, claimed_by, lease_expires_at,
+            --   status, is_blocked, ... }
 ctx.to_column / ctx.from_column / ctx.column
             -- { id, name, card_count, wip_limit, stage_type }
 ```
+
+Notable card fields for gates:
+
+| Field | Meaning |
+| --- | --- |
+| `blocked_by_open_count` | Open `blocks` dependencies targeting this card |
+| `assignee_id` | User id string, or null/empty when unassigned |
+| `estimate` | Numeric estimate when set |
+| `card_type` | Work type (default `feature`) |
 
 Default board columns: **To Do** (`backlog`), **In Progress** (`active`), **Done** (`done`). Prefer `stage_type` when gating Done/active work so renames still work.
 

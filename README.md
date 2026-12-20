@@ -167,7 +167,7 @@ export EXISTAN_PLUGINS_DIR=./plugins/examples
 # then start the server; open Plugins in the top bar to inspect & reload
 ```
 
-- Starter library: [`plugins/examples/`](plugins/examples/) (seven ready-to-run scripts)
+- Starter library: [`plugins/examples/`](plugins/examples/) (seventeen ready-to-run scripts)
 - Developer reference: [`docs/plugins.md`](docs/plugins.md)
 
 ## Configuration
