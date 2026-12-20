@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 72" role="img" aria-label="existan">
+  <title>existan</title>
+  <!-- Icon: two Kanban lanes with a bridging card -->
+  <g transform="translate(8, 12)">
+    <!-- Left lane -->
+    <rect x="0" y="0" width="14" height="48" rx="4" fill="#1e7352"/>
+    <!-- Right lane -->
+    <rect x="22" y="0" width="14" height="48" rx="4" fill="#3b5bdb"/>
+    <!-- Bridging card -->
+    <rect x="4" y="14" width="28" height="20" rx="5" fill="#1f6f8b"/>
+    <!-- Soft inner highlight on card -->
+    <rect x="8" y="18" width="20" height="4" rx="2" fill="#ffffff" opacity="0.45"/>
+    <rect x="8" y="26" width="12" height="3" rx="1.5" fill="#ffffff" opacity="0.28"/>
+  </g>
+  <!-- Wordmark -->
+  <text
+    x="62"
+    y="47"
+    font-family="system-ui, -apple-system, 'Segoe UI', Inter, sans-serif"
+    font-size="36"
+    font-weight="700"
+    letter-spacing="-0.04em"
+    fill="#0f172a"
+  >existan</text>
+</svg>
