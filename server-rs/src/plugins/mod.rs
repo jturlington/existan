@@ -1,20 +1,23 @@
-//! Lua 5.4 plugin loader and flow-gate engine (Step 1).
+//! Lua 5.4 plugin loader, flow gates, after-hooks, board API, and KV store.
 //!
-//! Plugins live under `EXISTAN_PLUGINS_DIR` (default `./plugins`). Each `*.lua`
-//! file runs in a sandboxed Lua VM and may register `before_*` gate handlers
-//! via `existan.on(event, fn)`.
+//! Plugins live under `EXISTAN_PLUGINS_DIR` (default `./plugins`).
+
+mod api;
+mod context;
+
+pub use context::*;
 
 use crate::console::emit_event;
 use crate::db::{Db, DbError};
-use crate::models::{
-    BoardColumn, Card, CardWriteBody, Project, RequestActor, LOCAL_USER_EMAIL, LOCAL_USER_ID,
-};
+use crate::models::CardWriteBody;
+use api::install_existan_api;
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table,
     Value as LuaValue, VmState,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,19 +29,41 @@ pub const PLUGIN_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const PLUGIN_INSTRUCTION_LIMIT: u64 = 500_000;
 /// Soft wall-clock budget checked from the instruction hook (~250 ms).
 pub const PLUGIN_TIMEOUT_MS: u128 = 250;
+/// Max nested after-hook depth (plugin mutations scheduling further after_*).
+pub const MAX_AFTER_HOOK_DEPTH: u32 = 3;
+/// Cap recent runtime errors retained per plugin.
+pub const MAX_RECENT_ERRORS: usize = 32;
 
 pub const EVENT_BEFORE_CARD_CREATE: &str = "before_card_create";
 pub const EVENT_BEFORE_CARD_MOVE: &str = "before_card_move";
 pub const EVENT_BEFORE_CARD_CLAIM: &str = "before_card_claim";
+pub const EVENT_AFTER_CARD_CREATE: &str = "after_card_create";
+pub const EVENT_AFTER_CARD_MOVE: &str = "after_card_move";
+pub const EVENT_AFTER_CARD_CLAIM: &str = "after_card_claim";
+pub const EVENT_AFTER_CARD_RELEASE: &str = "after_card_release";
+pub const EVENT_AFTER_COMMENT_CREATE: &str = "after_comment_create";
 
 const KNOWN_EVENTS: &[&str] = &[
     EVENT_BEFORE_CARD_CREATE,
     EVENT_BEFORE_CARD_MOVE,
     EVENT_BEFORE_CARD_CLAIM,
+    EVENT_AFTER_CARD_CREATE,
+    EVENT_AFTER_CARD_MOVE,
+    EVENT_AFTER_CARD_CLAIM,
+    EVENT_AFTER_CARD_RELEASE,
+    EVENT_AFTER_COMMENT_CREATE,
 ];
 
 /// Shared plugin engine held in [`AppState`].
 pub type SharedPluginEngine = Arc<Mutex<PluginEngine>>;
+pub type SharedDb = Arc<Mutex<Db>>;
+
+thread_local! {
+    static AFTER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static IN_AFTER_HOOK: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_AFTER: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_ENGINE: RefCell<Option<SharedPluginEngine>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone)]
 pub struct PluginReject {
@@ -52,15 +77,16 @@ pub struct PluginMeta {
     pub filename: String,
     pub hooks: Vec<String>,
     pub load_error: Option<String>,
+    pub recent_errors: Vec<String>,
 }
 
 struct LoadedPlugin {
     id: String,
     filename: String,
     lua: Lua,
-    /// event -> registered handler functions (registration order).
     hooks: HashMap<String, Vec<Function>>,
     load_error: Option<String>,
+    recent_errors: VecDeque<String>,
 }
 
 /// In-process Lua plugin registry.
@@ -70,7 +96,6 @@ pub struct PluginEngine {
 }
 
 impl PluginEngine {
-    /// Empty engine (no plugins dir / tests with zero overhead).
     pub fn empty() -> Self {
         Self {
             plugins_dir: PathBuf::from("./plugins"),
@@ -82,23 +107,30 @@ impl PluginEngine {
         Arc::new(Mutex::new(Self::empty()))
     }
 
-    /// Resolve `EXISTAN_PLUGINS_DIR` (default `./plugins`) and load all `*.lua`.
-    pub fn load_from_env() -> Self {
+    pub fn shared_from_env(db: SharedDb) -> SharedPluginEngine {
         let dir = std::env::var("EXISTAN_PLUGINS_DIR").unwrap_or_else(|_| "./plugins".into());
-        Self::load_from_dir(Path::new(&dir))
+        Self::shared_from_dir(Path::new(&dir), db)
     }
 
-    pub fn shared_from_env() -> SharedPluginEngine {
-        Arc::new(Mutex::new(Self::load_from_env()))
+    pub fn shared_from_dir(dir: &Path, db: SharedDb) -> SharedPluginEngine {
+        let engine = Arc::new(Mutex::new(Self::empty()));
+        let loaded = Self::load_from_dir(dir, Some(db), Some(engine.clone()));
+        *engine.lock().expect("plugin engine lock") = loaded;
+        engine
     }
 
-    pub fn shared_from_dir(dir: &Path) -> SharedPluginEngine {
-        Arc::new(Mutex::new(Self::load_from_dir(dir)))
+    /// Load without a live DB (unit tests for sandbox / syntax only).
+    pub fn load_from_dir_no_db(dir: &Path) -> Self {
+        Self::load_from_dir(dir, None, None)
     }
 
-    pub fn load_from_dir(dir: &Path) -> Self {
+    pub fn load_from_dir(
+        dir: &Path,
+        db: Option<SharedDb>,
+        engine: Option<SharedPluginEngine>,
+    ) -> Self {
         let plugins_dir = dir.to_path_buf();
-        let mut engine = Self {
+        let mut out = Self {
             plugins_dir: plugins_dir.clone(),
             plugins: Vec::new(),
         };
@@ -111,7 +143,7 @@ impl PluginEngine {
                     plugins_dir.display()
                 ),
             );
-            return engine;
+            return out;
         }
 
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&plugins_dir) {
@@ -134,7 +166,7 @@ impl PluginEngine {
                         plugins_dir.display()
                     ),
                 );
-                return engine;
+                return out;
             }
         };
 
@@ -147,17 +179,14 @@ impl PluginEngine {
                     plugins_dir.display()
                 ),
             );
-            return engine;
+            return out;
         }
 
         for path in entries {
-            let loaded = load_plugin_file(&path);
+            let loaded = load_plugin_file(&path, db.clone(), engine.clone());
             let name = loaded.id.clone();
             if let Some(ref err) = loaded.load_error {
-                emit_event(
-                    "[PLUGIN]",
-                    format!("failed to load {name}: {err}"),
-                );
+                emit_event("[PLUGIN]", format!("failed to load {name}: {err}"));
             } else {
                 let hooks = loaded
                     .hooks
@@ -173,10 +202,10 @@ impl PluginEngine {
                     ),
                 );
             }
-            engine.plugins.push(loaded);
+            out.plugins.push(loaded);
         }
 
-        engine
+        out
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -195,6 +224,7 @@ impl PluginEngine {
                     keys
                 },
                 load_error: p.load_error.clone(),
+                recent_errors: p.recent_errors.iter().cloned().collect(),
             })
             .collect()
     }
@@ -206,7 +236,20 @@ impl PluginEngine {
             .count()
     }
 
-    /// Run all registered handlers for `event`. First rejection short-circuits.
+    pub fn record_error(&mut self, plugin_id: &str, message: &str) {
+        emit_event(
+            "[PLUGIN]",
+            format!("[{plugin_id}] [error] {message}"),
+        );
+        if let Some(p) = self.plugins.iter_mut().find(|p| p.id == plugin_id) {
+            if p.recent_errors.len() >= MAX_RECENT_ERRORS {
+                p.recent_errors.pop_front();
+            }
+            p.recent_errors.push_back(message.to_string());
+        }
+    }
+
+    /// Run before_* gate handlers. First rejection short-circuits.
     pub fn run_gates(&self, event: &str, ctx: &Value) -> Result<(), PluginReject> {
         for plugin in &self.plugins {
             if plugin.load_error.is_some() {
@@ -234,6 +277,118 @@ impl PluginEngine {
         }
         Ok(())
     }
+
+    /// Dispatch after_* handlers; errors are recorded and do not propagate.
+    pub fn dispatch_after(&mut self, event: &str, ctx: &Value) {
+        let plugin_ids: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|p| p.load_error.is_none() && p.hooks.contains_key(event))
+            .map(|p| p.id.clone())
+            .collect();
+
+        for plugin_id in plugin_ids {
+            let handlers = {
+                let Some(plugin) = self.plugins.iter().find(|p| p.id == plugin_id) else {
+                    continue;
+                };
+                plugin.hooks.get(event).cloned().unwrap_or_default()
+            };
+            for handler in handlers {
+                let call_result = {
+                    let Some(plugin) = self.plugins.iter().find(|p| p.id == plugin_id) else {
+                        continue;
+                    };
+                    if let Err(e) = apply_invocation_guards(&plugin.lua) {
+                        Err(format!("guard setup failed: {e}"))
+                    } else {
+                        match json_to_lua(&plugin.lua, ctx) {
+                            Ok(ctx_lua) => {
+                                let r = handler.call::<MultiValue>(ctx_lua);
+                                clear_invocation_guards(&plugin.lua);
+                                r.map(|_| ()).map_err(|e| e.to_string())
+                            }
+                            Err(e) => {
+                                clear_invocation_guards(&plugin.lua);
+                                Err(format!("failed to build plugin context: {e}"))
+                            }
+                        }
+                    }
+                };
+                if let Err(msg) = call_result {
+                    self.record_error(
+                        &plugin_id,
+                        &format!("after-hook '{event}' error: {msg}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Fire after_* hooks after the DB mutation has committed. Never fails the caller.
+pub fn fire_after_hooks(engine: &SharedPluginEngine, event: &str, ctx: Value) {
+    ACTIVE_ENGINE.with(|slot| {
+        *slot.borrow_mut() = Some(engine.clone());
+    });
+    run_after_level(engine, event, ctx, 1);
+    // Drain any leftover deferred at top level.
+    loop {
+        let next = DEFERRED_AFTER.with(|q| q.borrow_mut().pop());
+        let Some((ev, c)) = next else { break };
+        let depth = AFTER_DEPTH.get().saturating_add(1).max(1);
+        run_after_level(engine, &ev, c, depth);
+    }
+    ACTIVE_ENGINE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    AFTER_DEPTH.set(0);
+    IN_AFTER_HOOK.set(false);
+}
+
+fn run_after_level(engine: &SharedPluginEngine, event: &str, ctx: Value, depth: u32) {
+    if depth > MAX_AFTER_HOOK_DEPTH {
+        emit_event(
+            "[PLUGIN]",
+            format!(
+                "after-hook recursion limit ({MAX_AFTER_HOOK_DEPTH}) reached; skipping '{event}'"
+            ),
+        );
+        return;
+    }
+    AFTER_DEPTH.set(depth);
+    IN_AFTER_HOOK.set(true);
+    if let Ok(mut guard) = engine.lock() {
+        guard.dispatch_after(event, &ctx);
+    }
+    let nested = DEFERRED_AFTER.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for (ev, c) in nested {
+        run_after_level(engine, &ev, c, depth + 1);
+    }
+    AFTER_DEPTH.set(depth.saturating_sub(1));
+}
+
+/// Schedule or immediately fire an after_* event from a plugin board mutation.
+pub fn schedule_after_from_mutation(event: &str, ctx: Value) {
+    if IN_AFTER_HOOK.get() {
+        let depth = AFTER_DEPTH.get();
+        if depth >= MAX_AFTER_HOOK_DEPTH {
+            emit_event(
+                "[PLUGIN]",
+                format!(
+                    "after-hook recursion limit ({MAX_AFTER_HOOK_DEPTH}) reached; skipping nested '{event}'"
+                ),
+            );
+            return;
+        }
+        DEFERRED_AFTER.with(|q| q.borrow_mut().push((event.to_string(), ctx)));
+        return;
+    }
+    ACTIVE_ENGINE.with(|slot| {
+        if let Some(engine) = slot.borrow().as_ref() {
+            fire_after_hooks(engine, event, ctx);
+        }
+    });
 }
 
 fn interpret_gate_result(
@@ -257,7 +412,7 @@ fn interpret_gate_result(
         LuaValue::Boolean(false) => {
             let reason = match iter.next() {
                 Some(LuaValue::String(s)) => s.to_string_lossy(),
-                Some(other) => match lua_to_json(&other) {
+                Some(other) => match lua_to_json_simple(&other) {
                     Ok(Value::String(s)) => s,
                     Ok(v) => v.to_string(),
                     Err(_) => "Action rejected by plugin.".into(),
@@ -271,8 +426,7 @@ fn interpret_gate_result(
         }
         LuaValue::Table(t) => {
             let allow = t.get::<LuaValue>("allow").unwrap_or(LuaValue::Nil);
-            let rejected = matches!(allow, LuaValue::Boolean(false));
-            if rejected {
+            if matches!(allow, LuaValue::Boolean(false)) {
                 let reason = match t.get::<LuaValue>("reason").unwrap_or(LuaValue::Nil) {
                     LuaValue::String(s) => {
                         let s = s.to_string_lossy();
@@ -289,19 +443,18 @@ fn interpret_gate_result(
                     reason,
                 })
             } else {
-                // Tables without allow=false are treated as allow (forward-compatible).
                 Ok(())
             }
         }
-        other => {
-            // Non-false scalars (numbers, strings) do not reject.
-            let _ = other;
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 
-fn load_plugin_file(path: &Path) -> LoadedPlugin {
+fn load_plugin_file(
+    path: &Path,
+    db: Option<SharedDb>,
+    engine: Option<SharedPluginEngine>,
+) -> LoadedPlugin {
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -322,6 +475,7 @@ fn load_plugin_file(path: &Path) -> LoadedPlugin {
                 lua: blank_lua(),
                 hooks: HashMap::new(),
                 load_error: Some(format!("read error: {e}")),
+                recent_errors: VecDeque::new(),
             };
         }
     };
@@ -335,20 +489,21 @@ fn load_plugin_file(path: &Path) -> LoadedPlugin {
                 lua: blank_lua(),
                 hooks: HashMap::new(),
                 load_error: Some(format!("sandbox init failed: {e}")),
+                recent_errors: VecDeque::new(),
             };
         }
     };
 
-    let hooks: Arc<Mutex<HashMap<String, Vec<Function>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let hooks: Arc<Mutex<HashMap<String, Vec<Function>>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    if let Err(e) = install_existan_api(&lua, &id, hooks.clone()) {
+    if let Err(e) = install_existan_api(&lua, &id, hooks.clone(), db, engine) {
         return LoadedPlugin {
             id,
             filename,
             lua,
             hooks: HashMap::new(),
             load_error: Some(format!("API install failed: {e}")),
+            recent_errors: VecDeque::new(),
         };
     }
 
@@ -359,6 +514,7 @@ fn load_plugin_file(path: &Path) -> LoadedPlugin {
             lua,
             hooks: HashMap::new(),
             load_error: Some(format!("guard setup failed: {e}")),
+            recent_errors: VecDeque::new(),
         };
     }
 
@@ -372,6 +528,7 @@ fn load_plugin_file(path: &Path) -> LoadedPlugin {
             lua,
             hooks: HashMap::new(),
             load_error: Some(format!("load error: {e}")),
+            recent_errors: VecDeque::new(),
         };
     }
 
@@ -382,6 +539,7 @@ fn load_plugin_file(path: &Path) -> LoadedPlugin {
         lua,
         hooks: registered,
         load_error: None,
+        recent_errors: VecDeque::new(),
     }
 }
 
@@ -390,7 +548,6 @@ fn blank_lua() -> Lua {
 }
 
 fn create_sandbox() -> mlua::Result<Lua> {
-    // Safe subset: base (always) + table/string/math/utf8 + os (then stripped).
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::OS;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
     harden_globals(&lua)?;
@@ -399,15 +556,13 @@ fn create_sandbox() -> mlua::Result<Lua> {
 
 fn harden_globals(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
-
-    // Dangerous loaders / module system.
     for name in [
         "dofile",
         "loadfile",
         "load",
         "require",
         "collectgarbage",
-        "print", // prefer existan.log
+        "print",
     ] {
         globals.set(name, LuaValue::Nil)?;
     }
@@ -415,7 +570,6 @@ fn harden_globals(lua: &Lua) -> mlua::Result<()> {
     globals.set("package", LuaValue::Nil)?;
     globals.set("debug", LuaValue::Nil)?;
 
-    // Keep only safe os.* helpers.
     let safe_os = lua.create_table()?;
     if let Ok(os) = globals.get::<Table>("os") {
         for key in ["time", "date", "difftime", "clock"] {
@@ -425,66 +579,11 @@ fn harden_globals(lua: &Lua) -> mlua::Result<()> {
         }
     }
     globals.set("os", safe_os)?;
-
     Ok(())
 }
 
-fn install_existan_api(
-    lua: &Lua,
-    plugin_id: &str,
-    hooks: Arc<Mutex<HashMap<String, Vec<Function>>>>,
-) -> mlua::Result<()> {
-    let existan = lua.create_table()?;
-    let plugin_name = plugin_id.to_string();
-
-    let log_fn = lua.create_function(move |_lua, (a, b): (LuaValue, Option<LuaValue>)| {
-        let (level, msg) = match b {
-            Some(msg_v) => {
-                let level = match a {
-                    LuaValue::String(s) => s.to_string_lossy(),
-                    other => format!("{other:?}"),
-                };
-                let msg = match msg_v {
-                    LuaValue::String(s) => s.to_string_lossy(),
-                    other => format!("{other:?}"),
-                };
-                (level, msg)
-            }
-            None => {
-                let msg = match a {
-                    LuaValue::String(s) => s.to_string_lossy(),
-                    other => format!("{other:?}"),
-                };
-                ("info".into(), msg)
-            }
-        };
-        let level = level.to_ascii_lowercase();
-        emit_event(
-            "[PLUGIN]",
-            format!("[{plugin_name}] [{level}] {msg}"),
-        );
-        Ok(())
-    })?;
-    existan.set("log", log_fn)?;
-
-    let hooks_on = hooks.clone();
-    let plugin_for_on = plugin_id.to_string();
-    let on_fn = lua.create_function(move |_lua, (event, handler): (String, Function)| {
-        if !KNOWN_EVENTS.contains(&event.as_str()) {
-            return Err(mlua::Error::runtime(format!(
-                "unknown event '{event}' (plugin {plugin_for_on})"
-            )));
-        }
-        let mut guard = hooks_on
-            .lock()
-            .map_err(|_| mlua::Error::runtime("plugin hook registry poisoned"))?;
-        guard.entry(event).or_default().push(handler);
-        Ok(())
-    })?;
-    existan.set("on", on_fn)?;
-
-    lua.globals().set("existan", existan)?;
-    Ok(())
+pub(crate) fn known_events() -> &'static [&'static str] {
+    KNOWN_EVENTS
 }
 
 fn apply_invocation_guards(lua: &Lua) -> mlua::Result<()> {
@@ -511,12 +610,15 @@ fn clear_invocation_guards(lua: &Lua) {
     let _ = lua.set_memory_limit(0);
 }
 
-fn json_to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
+pub(crate) fn json_to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     lua.to_value(value)
 }
 
-fn lua_to_json(value: &LuaValue) -> mlua::Result<Value> {
-    // Best-effort via mlua serde bridge for nested values.
+pub(crate) fn lua_to_json_full(lua: &Lua, value: LuaValue) -> mlua::Result<Value> {
+    lua.from_value(value)
+}
+
+fn lua_to_json_simple(value: &LuaValue) -> mlua::Result<Value> {
     match value {
         LuaValue::Nil => Ok(Value::Null),
         LuaValue::Boolean(b) => Ok(Value::Bool(*b)),
@@ -525,202 +627,6 @@ fn lua_to_json(value: &LuaValue) -> mlua::Result<Value> {
         LuaValue::String(s) => Ok(Value::String(s.to_string_lossy())),
         other => Ok(json!(format!("{other:?}"))),
     }
-}
-
-// --- Context builders ---------------------------------------------------------
-
-pub fn actor_context(db: &Db, actor: &RequestActor) -> Value {
-    let email = if actor.is_agent() {
-        Value::Null
-    } else if actor.id == LOCAL_USER_ID {
-        json!(LOCAL_USER_EMAIL)
-    } else {
-        match db.get_user(&actor.id) {
-            Ok(u) => json!(u.email),
-            Err(_) => Value::Null,
-        }
-    };
-    json!({
-        "id": actor.id,
-        "email": email,
-        "name": actor.name,
-        "role": actor.role,
-        "is_agent": actor.is_agent(),
-    })
-}
-
-pub fn project_context(project: &Project) -> Value {
-    json!({
-        "id": project.id,
-        "name": project.name,
-        "key": project.key_prefix.clone().unwrap_or_default(),
-    })
-}
-
-pub fn column_context(db: &Db, col: &BoardColumn) -> Value {
-    let card_count = db.count_cards_in_column(&col.id).unwrap_or(0);
-    json!({
-        "id": col.id,
-        "name": col.name,
-        "card_count": card_count,
-        "wip_limit": col.wip_limit,
-        "stage_type": col.stage_type,
-    })
-}
-
-pub fn card_context(db: &Db, card: &Card) -> Value {
-    let subtasks = db.list_subtasks(card.id).unwrap_or_default();
-    let subtask_rows: Vec<Value> = subtasks
-        .iter()
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "title": s.title,
-                "done": s.is_done,
-            })
-        })
-        .collect();
-    let open_subtasks_count = subtasks.iter().filter(|s| !s.is_done).count() as i64;
-    let blocked_by_open_count = count_blocked_by_open(db, card.id);
-
-    let tags: Vec<Value> = card
-        .tags
-        .iter()
-        .map(|t| json!({ "id": t.id, "name": t.name, "color_hex": t.color_hex }))
-        .collect();
-
-    json!({
-        "id": card.id,
-        "key": card.display_key,
-        "title": card.title,
-        "description": card.description.clone().unwrap_or_default(),
-        "card_type": card.work_type.clone().unwrap_or_else(|| "feature".into()),
-        "column_id": card.column_id,
-        "assignee_id": card.assignee_id,
-        "estimate": card.estimate,
-        "tags": tags,
-        "metadata": card.metadata.clone(),
-        "subtasks": subtask_rows,
-        "open_subtasks_count": open_subtasks_count,
-        "blocked_by_open_count": blocked_by_open_count,
-        "claimed_by": card.claimed_by,
-        "lease_expires_at": card.lease_expires_at,
-        "status": card.status,
-        "is_blocked": card.is_blocked.unwrap_or(false),
-    })
-}
-
-/// Context for `before_card_create` before the row exists.
-pub fn incoming_card_context(db: &Db, body: &CardWriteBody, to_column: &BoardColumn) -> Value {
-    let tags = match &body.tag_ids {
-        Some(ids) => {
-            let mut out = Vec::new();
-            for id in ids {
-                if let Ok(tag) = db.get_tag(id) {
-                    out.push(json!({
-                        "id": tag.id,
-                        "name": tag.name,
-                        "color_hex": tag.color_hex,
-                    }));
-                } else {
-                    out.push(json!({ "id": id, "name": id, "color_hex": "#888888" }));
-                }
-            }
-            out
-        }
-        None => Vec::new(),
-    };
-    let estimate = match &body.estimate {
-        Some(Value::Null) | None => Value::Null,
-        Some(Value::Number(n)) => json!(n.as_f64()),
-        Some(Value::String(s)) if s.trim().is_empty() => Value::Null,
-        Some(Value::String(s)) => json!(s.parse::<f64>().ok()),
-        Some(other) => other.clone(),
-    };
-    json!({
-        "id": Value::Null,
-        "key": Value::Null,
-        "title": body.title.clone().unwrap_or_default(),
-        "description": body.description.clone().unwrap_or_default(),
-        "card_type": body.work_type.clone().unwrap_or_else(|| "feature".into()),
-        "column_id": to_column.id,
-        "assignee_id": match &body.assignee_id {
-            Some(Value::Null) | None => Value::Null,
-            Some(Value::String(s)) => json!(s),
-            Some(other) => other.clone(),
-        },
-        "estimate": estimate,
-        "tags": tags,
-        "metadata": body.metadata.clone().unwrap_or_else(|| json!({})),
-        "subtasks": [],
-        "open_subtasks_count": 0,
-        "blocked_by_open_count": 0,
-        "claimed_by": Value::Null,
-        "lease_expires_at": Value::Null,
-        "status": Db::status_from_column(to_column),
-        "is_blocked": false,
-    })
-}
-
-fn count_blocked_by_open(db: &Db, card_id: i64) -> i64 {
-    let deps = db.list_dependencies(card_id).unwrap_or_default();
-    deps.iter()
-        .filter(|d| {
-            d.relation_type == "blocks"
-                && d.target_card_id == card_id
-                && d.peer_status.as_deref() != Some("done")
-        })
-        .count() as i64
-}
-
-pub fn build_create_ctx(
-    db: &Db,
-    actor: &RequestActor,
-    project: &Project,
-    body: &CardWriteBody,
-    to_column: &BoardColumn,
-) -> Value {
-    json!({
-        "event": EVENT_BEFORE_CARD_CREATE,
-        "actor": actor_context(db, actor),
-        "project": project_context(project),
-        "card": incoming_card_context(db, body, to_column),
-        "to_column": column_context(db, to_column),
-    })
-}
-
-pub fn build_move_ctx(
-    db: &Db,
-    actor: &RequestActor,
-    project: &Project,
-    card: &Card,
-    from_column: &BoardColumn,
-    to_column: &BoardColumn,
-) -> Value {
-    json!({
-        "event": EVENT_BEFORE_CARD_MOVE,
-        "actor": actor_context(db, actor),
-        "project": project_context(project),
-        "card": card_context(db, card),
-        "from_column": column_context(db, from_column),
-        "to_column": column_context(db, to_column),
-    })
-}
-
-pub fn build_claim_ctx(
-    db: &Db,
-    actor: &RequestActor,
-    project: &Project,
-    card: &Card,
-    column: &BoardColumn,
-) -> Value {
-    json!({
-        "event": EVENT_BEFORE_CARD_CLAIM,
-        "actor": actor_context(db, actor),
-        "project": project_context(project),
-        "card": card_context(db, card),
-        "column": column_context(db, column),
-    })
 }
 
 /// Map a plugin rejection into a [`DbError`] for REST/MCP.
@@ -742,40 +648,10 @@ where
     f(&guard)
 }
 
-/// Resolve create target column the same way `create_card_as` does (for gates).
-pub fn resolve_create_column(db: &Db, body: &CardWriteBody) -> Result<(Project, BoardColumn), DbError> {
-    let project_id = body
-        .project_id
-        .ok_or_else(|| DbError::BadRequest("project_id is required.".into()))?;
-    let project = db.get_project(project_id)?;
-    let col = if let Some(ref cid) = body.column_id {
-        let col = db.get_column(cid)?;
-        if col.project_id != project_id {
-            return Err(DbError::BadRequest(
-                "column_id does not belong to project.".into(),
-            ));
-        }
-        col
-    } else {
-        let status = body
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("todo");
-        if !matches!(status, "todo" | "in_progress" | "done") {
-            return Err(DbError::BadRequest("Invalid status.".into()));
-        }
-        db.column_for_status(project_id, status)?
-    };
-    Ok((project, col))
-}
-
-/// Helpers used by routes/MCP before mutations.
 pub fn check_before_card_create(
     engine: &SharedPluginEngine,
     db: &Db,
-    actor: &RequestActor,
+    actor: &crate::models::RequestActor,
     body: &CardWriteBody,
 ) -> Result<(), DbError> {
     let (project, to_column) = resolve_create_column(db, body)?;
@@ -790,7 +666,7 @@ pub fn check_before_card_create(
 pub fn check_before_card_move(
     engine: &SharedPluginEngine,
     db: &Db,
-    actor: &RequestActor,
+    actor: &crate::models::RequestActor,
     card_id: i64,
     body: &CardWriteBody,
 ) -> Result<(), DbError> {
@@ -806,7 +682,6 @@ pub fn check_before_card_move(
         .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
     let from_column = db.get_column(&from_col_id)?;
 
-    // Determine destination column (column_id or status), mirroring patch_card.
     let to_column = if let Some(ref cid) = body.column_id {
         let col = db.get_column(cid)?;
         if col.project_id != project_id {
@@ -822,7 +697,6 @@ pub fn check_before_card_move(
         }
         db.column_for_status(project_id, status)?
     } else {
-        // No column change — skip move gates.
         return Ok(());
     };
 
@@ -841,8 +715,8 @@ pub fn check_before_card_move(
 pub fn check_before_card_claim(
     engine: &SharedPluginEngine,
     db: &Db,
-    actor: &RequestActor,
-    card: &Card,
+    actor: &crate::models::RequestActor,
+    card: &crate::models::Card,
 ) -> Result<(), DbError> {
     let project_id = card
         .project_id
@@ -868,7 +742,7 @@ pub fn eval_sandbox_snippet(source: &str) -> Result<Value, String> {
     let result = lua.load(source).eval::<LuaValue>();
     clear_invocation_guards(&lua);
     match result {
-        Ok(v) => lua_to_json(&v).map_err(|e| e.to_string()),
+        Ok(v) => lua_to_json_simple(&v).map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -882,7 +756,7 @@ mod unit_tests {
     #[test]
     fn missing_dir_loads_cleanly() {
         let dir = tempdir().unwrap().path().join("nope");
-        let engine = PluginEngine::load_from_dir(&dir);
+        let engine = PluginEngine::load_from_dir_no_db(&dir);
         assert_eq!(engine.loaded_ok_count(), 0);
         assert!(engine.metadata().is_empty());
     }
@@ -890,7 +764,7 @@ mod unit_tests {
     #[test]
     fn empty_dir_loads_cleanly() {
         let dir = tempdir().unwrap();
-        let engine = PluginEngine::load_from_dir(dir.path());
+        let engine = PluginEngine::load_from_dir_no_db(dir.path());
         assert_eq!(engine.loaded_ok_count(), 0);
     }
 
@@ -909,7 +783,7 @@ mod unit_tests {
             )
             .unwrap();
         }
-        let engine = PluginEngine::load_from_dir(dir.path());
+        let engine = PluginEngine::load_from_dir_no_db(dir.path());
         let meta = engine.metadata();
         assert_eq!(meta.len(), 2);
         assert!(meta[0].load_error.is_some());
@@ -920,21 +794,9 @@ mod unit_tests {
     #[test]
     fn sandbox_hides_io_and_os_execute() {
         let lua = create_sandbox().unwrap();
-        let io_nil: bool = lua
-            .load("return io == nil")
-            .eval()
-            .unwrap();
-        assert!(io_nil);
-        let exec_nil: bool = lua
-            .load("return os.execute == nil")
-            .eval()
-            .unwrap();
-        assert!(exec_nil);
-        let loadfile_nil: bool = lua
-            .load("return loadfile == nil")
-            .eval()
-            .unwrap();
-        assert!(loadfile_nil);
+        assert!(lua.load("return io == nil").eval::<bool>().unwrap());
+        assert!(lua.load("return os.execute == nil").eval::<bool>().unwrap());
+        assert!(lua.load("return loadfile == nil").eval::<bool>().unwrap());
     }
 
     #[test]
@@ -959,7 +821,7 @@ mod unit_tests {
             )
             .unwrap();
         }
-        let engine = PluginEngine::load_from_dir(dir.path());
+        let engine = PluginEngine::load_from_dir_no_db(dir.path());
         let ctx = json!({ "event": "before_card_move" });
         let err = engine.run_gates(EVENT_BEFORE_CARD_MOVE, &ctx).unwrap_err();
         assert_eq!(err.reason, "WIP limit reached");

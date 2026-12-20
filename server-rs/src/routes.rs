@@ -17,8 +17,11 @@ use crate::models::{
     ReorderProjectsBody, RequestActor, AGENT_TOKEN_PREFIX, LOCAL_USER_EMAIL, LOCAL_USER_ID,
 };
 use crate::plugins::{
-    check_before_card_claim, check_before_card_create, check_before_card_move, PluginEngine,
-    SharedPluginEngine,
+    build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx, build_after_move_ctx,
+    build_after_release_ctx, check_before_card_claim, check_before_card_create,
+    check_before_card_move, fire_after_hooks, PluginEngine, SharedPluginEngine,
+    EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE,
+    EVENT_AFTER_CARD_RELEASE, EVENT_AFTER_COMMENT_CREATE,
 };
 use crate::webhooks::{
     agent_matches_webhook_filters, build_webhook_payload, compact_json_bytes,
@@ -298,7 +301,23 @@ fn claim_next_respecting_plugins(
             continue;
         }
         match with_db(state, |db| db.claim_card(candidate.id, actor, ttl)) {
-            Ok((card, _)) => return Ok(Some(card)),
+            Ok((card, _)) => {
+                if let Ok(ctx) = with_db(state, |db| {
+                    let project_id = card.project_id.ok_or_else(|| {
+                        DbError::BadRequest("Card has no project.".into())
+                    })?;
+                    let project = db.get_project(project_id)?;
+                    let col_id = card
+                        .column_id
+                        .as_deref()
+                        .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+                    let column = db.get_column(col_id)?;
+                    Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+                }
+                return Ok(Some(card));
+            }
             Err(ApiError(DbError::ClaimConflict { .. })) => continue,
             Err(e) => return Err(e),
         }
@@ -1301,6 +1320,20 @@ async fn create_card(
             actor_label(&actor.actor_type, &actor.name)
         ),
     );
+    if let Ok(ctx) = with_db(&state, |db| {
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        let col_id = card
+            .column_id
+            .as_deref()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let to_column = db.get_column(col_id)?;
+        Ok(build_after_create_ctx(db, &actor, &project, &card, &to_column))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CREATE, ctx);
+    }
     spawn_card_webhooks(state.clone(), "card.created", card.clone(), actor, None);
     Ok((StatusCode::CREATED, Json(json!({ "card": card }))))
 }
@@ -1320,6 +1353,10 @@ async fn patch_card(
     })?;
     let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
+    let from_column = before
+        .column_id
+        .as_ref()
+        .and_then(|cid| with_db(&state, |db| db.get_column(cid)).ok());
     let card = with_db(&state, |db| db.patch_card_as(id, &body, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     let moved = before.column_id != card.column_id;
@@ -1333,6 +1370,20 @@ async fn patch_card(
                 actor_label(&actor.actor_type, &actor.name)
             ),
         );
+        if let (Some(from_col), Some(to_id)) = (from_column.as_ref(), card.column_id.as_ref()) {
+            if let Ok(ctx) = with_db(&state, |db| {
+                let project_id = card.project_id.ok_or_else(|| {
+                    DbError::BadRequest("Card has no project.".into())
+                })?;
+                let project = db.get_project(project_id)?;
+                let to_column = db.get_column(to_id)?;
+                Ok(build_after_move_ctx(
+                    db, &actor, &project, &card, from_col, &to_column,
+                ))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+            }
+        }
         spawn_card_webhooks(
             state.clone(),
             "card.moved",
@@ -1407,6 +1458,20 @@ async fn claim_card(
                     format!("claim card={key} holder={who} ttl={ttl}s"),
                 );
             }
+            if let Ok(ctx) = with_db(&state, |db| {
+                let project_id = card.project_id.ok_or_else(|| {
+                    DbError::BadRequest("Card has no project.".into())
+                })?;
+                let project = db.get_project(project_id)?;
+                let col_id = card
+                    .column_id
+                    .as_deref()
+                    .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+                let column = db.get_column(col_id)?;
+                Ok(build_after_claim_ctx(db, &actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+            }
             Ok(Json(json!({ "card": card })))
         }
         Err(ApiError(DbError::ClaimConflict {
@@ -1449,6 +1514,20 @@ async fn release_card(
             actor_label(&actor.actor_type, &actor.name)
         ),
     );
+    if let Ok(ctx) = with_db(&state, |db| {
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        let col_id = card
+            .column_id
+            .as_deref()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let column = db.get_column(col_id)?;
+        Ok(build_after_release_ctx(db, &actor, &project, &card, &column))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_RELEASE, ctx);
+    }
     Ok(Json(json!({ "card": card })))
 }
 
@@ -1579,6 +1658,16 @@ async fn create_comment(
     let comment = with_db(&state, |db| {
         db.create_comment_as(id, &body.body, &actor)
     })?;
+    if let Ok(ctx) = with_db(&state, |db| {
+        let card = db.get_card(id)?;
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        Ok(build_after_comment_ctx(db, &actor, &project, &card, &comment))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_COMMENT_CREATE, ctx);
+    }
     Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))))
 }
 
@@ -2021,10 +2110,28 @@ pub fn test_router_with_plugins(
         .with_state(state)
 }
 
+/// Build a test router that loads Lua plugins from `plugins_dir` against a shared DB.
+pub fn test_router_with_plugins_dir(db: Db, plugins_dir: &std::path::Path) -> Router {
+    let db = Arc::new(Mutex::new(db));
+    let plugins = PluginEngine::shared_from_dir(plugins_dir, db.clone());
+    let state = AppState {
+        db,
+        web_dist: None,
+        auth_enabled: false,
+        cookie_secure: false,
+        plugins,
+    };
+    Router::new()
+        .nest("/api", api_router())
+        .route("/mcp", axum::routing::get(mcp_get).post(mcp_post))
+        .with_state(state)
+}
+
 /// Full app router with embedded (or override) static assets — for SPA tests.
 pub fn test_app_router(db: Db, web_dist: WebDistOverride) -> Router {
+    let db = Arc::new(Mutex::new(db));
     app_router(AppState {
-        db: Arc::new(Mutex::new(db)),
+        db: db.clone(),
         web_dist,
         auth_enabled: false,
         cookie_secure: false,

@@ -9,7 +9,10 @@ use crate::db::{Db, DbError};
 use crate::metrics::parse_metrics_days;
 use crate::models::{clamp_claim_ttl, Card, CardWriteBody, RequestActor, AGENT_TOKEN_PREFIX};
 use crate::plugins::{
-    check_before_card_claim, check_before_card_create, check_before_card_move,
+    build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx, build_after_move_ctx,
+    build_after_release_ctx, check_before_card_claim, check_before_card_create,
+    check_before_card_move, fire_after_hooks, EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE,
+    EVENT_AFTER_CARD_MOVE, EVENT_AFTER_CARD_RELEASE, EVENT_AFTER_COMMENT_CREATE,
 };
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -303,7 +306,16 @@ fn mcp_claim_next_respecting_plugins(
             continue;
         }
         match with_db_mcp(state, |db| db.claim_card(candidate.id, actor, ttl)) {
-            Ok((card, _)) => return Ok(Some(card)),
+            Ok((card, _)) => {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+                }
+                return Ok(Some(card));
+            }
             Err(DbError::ClaimConflict { .. }) => continue,
             Err(e) => return Err(e),
         }
@@ -367,6 +379,13 @@ fn dispatch_tool(
                 check_before_card_create(&state.plugins, db, actor, &body)
             })?;
             let card = with_db_mcp(state, |db| db.create_card_as(&body, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let to_column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_create_ctx(db, actor, &project, &card, &to_column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CREATE, ctx);
+            }
             Ok(json!({ "card": card }))
         }
         "update_card" => {
@@ -390,10 +409,21 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(patch_args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid update_card arguments: {e}"))
             })?;
+            let before = with_db_mcp(state, |db| db.get_card(card_id))?;
             with_db_mcp(state, |db| {
                 check_before_card_move(&state.plugins, db, actor, card_id, &body)
             })?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
+            if before.column_id != card.column_id {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let from = db.get_column(before.column_id.as_deref().unwrap_or(""))?;
+                    let to = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_move_ctx(db, actor, &project, &card, &from, &to))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+                }
+            }
             Ok(json!({ "card": card }))
         }
         "move_card" => {
@@ -411,10 +441,21 @@ fn dispatch_tool(
                 via: Some("mcp".into()),
                 ..Default::default()
             };
+            let before = with_db_mcp(state, |db| db.get_card(card_id))?;
             with_db_mcp(state, |db| {
                 check_before_card_move(&state.plugins, db, actor, card_id, &body)
             })?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
+            if before.column_id != card.column_id {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let from = db.get_column(before.column_id.as_deref().unwrap_or(""))?;
+                    let to = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_move_ctx(db, actor, &project, &card, &from, &to))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+                }
+            }
             Ok(json!({ "card": card }))
         }
         "add_comment" => {
@@ -427,6 +468,13 @@ fn dispatch_tool(
             let body_text = require_str(&args, "body")?;
             let comment =
                 with_db_mcp(state, |db| db.create_comment_as(card_id, body_text, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let card = db.get_card(card_id)?;
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                Ok(build_after_comment_ctx(db, actor, &project, &card, &comment))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_COMMENT_CREATE, ctx);
+            }
             Ok(json!({ "comment": comment }))
         }
         "claim_card" => {
@@ -443,6 +491,13 @@ fn dispatch_tool(
             })?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+            }
             Ok(json!({ "card": card, "renewed": renewed }))
         }
         "release_card" => {
@@ -453,6 +508,13 @@ fn dispatch_tool(
             }
             let card_id = require_i64(&args, "card_id")?;
             let card = with_db_mcp(state, |db| db.release_card(card_id, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_release_ctx(db, actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_RELEASE, ctx);
+            }
             Ok(json!({ "card": card }))
         }
         "claim_next_card" => {

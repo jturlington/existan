@@ -4,11 +4,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use existan::db::Db;
 use existan::plugins::PluginEngine;
-use existan::routes::test_router_with_plugins;
+use existan::routes::{test_router_with_plugins, test_router_with_plugins_dir};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::sync::Arc;
 use tempfile::tempdir;
 use tower::ServiceExt;
 
@@ -18,8 +17,7 @@ fn write_plugin(dir: &std::path::Path, name: &str, source: &str) {
 }
 
 fn app_with_plugins(dir: &std::path::Path) -> axum::Router {
-    let plugins = PluginEngine::shared_from_dir(dir);
-    test_router_with_plugins(Db::open_in_memory().expect("db"), false, plugins)
+    test_router_with_plugins_dir(Db::open_in_memory().expect("db"), dir)
 }
 
 fn app_empty() -> axum::Router {
@@ -564,7 +562,7 @@ end)
 "#,
     );
 
-    let engine = PluginEngine::load_from_dir(dir.path());
+    let engine = PluginEngine::load_from_dir_no_db(dir.path());
     assert_eq!(engine.loaded_ok_count(), 2);
     let meta = engine.metadata();
     assert!(meta.iter().any(|m| m.id == "01_broken" && m.load_error.is_some()));
@@ -578,11 +576,7 @@ end)
     );
 
     // Server still serves with mixed plugins; create works via 02_sandbox.
-    let router = test_router_with_plugins(
-        Db::open_in_memory().expect("db"),
-        false,
-        Arc::new(std::sync::Mutex::new(engine)),
-    );
+    let router = test_router_with_plugins_dir(Db::open_in_memory().expect("db"), dir.path());
     let (router, project_id, todo, active, _done) = board_fixture(router).await;
     let (status, body) = json_request(
         router.clone(),

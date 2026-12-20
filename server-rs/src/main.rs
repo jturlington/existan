@@ -140,9 +140,10 @@ async fn run_server() {
         tracing::info!(auth_enabled = true, "local SQLite auth enabled");
     }
 
-    let plugins = PluginEngine::shared_from_env();
+    let db = Arc::new(Mutex::new(db));
+    let plugins = PluginEngine::shared_from_env(db.clone());
     let state = AppState {
-        db: Arc::new(Mutex::new(db)),
+        db,
         web_dist,
         auth_enabled: auth.enabled,
         cookie_secure: auth.cookie_secure,
