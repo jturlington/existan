@@ -16,6 +16,10 @@ use crate::models::{
     PatchSubtaskBody, PatchUserBody, ReorderColumnsBody, ReorderCustomFieldsBody,
     ReorderProjectsBody, RequestActor, AGENT_TOKEN_PREFIX, LOCAL_USER_EMAIL, LOCAL_USER_ID,
 };
+use crate::plugins::{
+    check_before_card_claim, check_before_card_create, check_before_card_move, PluginEngine,
+    SharedPluginEngine,
+};
 use crate::webhooks::{
     agent_matches_webhook_filters, build_webhook_payload, compact_json_bytes,
     deliver_webhook_with_retries, is_known_webhook_event,
@@ -228,6 +232,14 @@ impl IntoResponse for ApiError {
                 })),
             )
                 .into_response(),
+            DbError::PluginRejected { plugin, reason } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": reason,
+                    "plugin": plugin,
+                })),
+            )
+                .into_response(),
             other => {
                 let (status, msg) = match other {
                     DbError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
@@ -235,6 +247,7 @@ impl IntoResponse for ApiError {
                     DbError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
                     DbError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m.clone()),
                     DbError::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone()),
+                    DbError::PluginRejected { .. } => unreachable!(),
                     DbError::ClaimConflict { .. } => unreachable!(),
                     DbError::Sqlite(e) => {
                         tracing::error!("sqlite error: {e}");
@@ -259,6 +272,38 @@ where
         .lock()
         .map_err(|_| ApiError(DbError::BadRequest("Database lock poisoned.".into())))?;
     f(&db).map_err(ApiError::from)
+}
+
+/// Claim-next that skips cards rejected by `before_card_claim` and tries the next candidate.
+fn claim_next_respecting_plugins(
+    state: &AppState,
+    project_id: i64,
+    column_id: Option<&str>,
+    work_type: Option<&str>,
+    actor: &RequestActor,
+    ttl: i64,
+) -> Result<Option<Card>, ApiError> {
+    let candidates = with_db(state, |db| {
+        db.list_claimable_cards(project_id, column_id, work_type)
+    })?;
+    for candidate in candidates {
+        let allowed = with_db(state, |db| {
+            match check_before_card_claim(&state.plugins, db, actor, &candidate) {
+                Ok(()) => Ok(true),
+                Err(DbError::PluginRejected { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !allowed {
+            continue;
+        }
+        match with_db(state, |db| db.claim_card(candidate.id, actor, ttl)) {
+            Ok((card, _)) => return Ok(Some(card)),
+            Err(ApiError(DbError::ClaimConflict { .. })) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve agent bearer, session cookie (auth mode), or open-mode local admin.
@@ -1243,6 +1288,9 @@ async fn create_card(
     Json(body): Json<CardWriteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    with_db(&state, |db| {
+        check_before_card_create(&state.plugins, db, &actor, &body)
+    })?;
     let card = with_db(&state, |db| db.create_card_as(&body, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1267,6 +1315,9 @@ async fn patch_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    with_db(&state, |db| {
+        check_before_card_move(&state.plugins, db, &actor, id, &body)
+    })?;
     let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
     let card = with_db(&state, |db| db.patch_card_as(id, &body, &actor))?;
@@ -1338,6 +1389,10 @@ async fn claim_card(
     }
     let ttl = clamp_claim_ttl(body.ok().and_then(|Json(b)| b.ttl_seconds));
     let who = actor_label(&actor.actor_type, &actor.name);
+    with_db(&state, |db| {
+        let card = db.get_card(id)?;
+        check_before_card_claim(&state.plugins, db, &actor, &card)
+    })?;
     match with_db(&state, |db| db.claim_card(id, &actor, ttl)) {
         Ok((card, renewed)) => {
             let key = card.display_key.as_deref().unwrap_or("?");
@@ -1409,15 +1464,14 @@ async fn claim_next_card(
     }
     let body = body.ok().map(|Json(b)| b).unwrap_or_default();
     let ttl = clamp_claim_ttl(body.ttl_seconds);
-    let card = with_db(&state, |db| {
-        db.claim_next_card(
-            id,
-            body.column_id.as_deref(),
-            body.work_type.as_deref(),
-            &actor,
-            ttl,
-        )
-    })?;
+    let card = claim_next_respecting_plugins(
+        &state,
+        id,
+        body.column_id.as_deref(),
+        body.work_type.as_deref(),
+        &actor,
+        ttl,
+    )?;
     match card {
         Some(card) => {
             let key = card.display_key.as_deref().unwrap_or("?");
@@ -1946,11 +2000,20 @@ pub fn test_router(db: Db) -> Router {
 }
 
 pub fn test_router_with_auth(db: Db, auth_enabled: bool) -> Router {
+    test_router_with_plugins(db, auth_enabled, PluginEngine::shared_empty())
+}
+
+pub fn test_router_with_plugins(
+    db: Db,
+    auth_enabled: bool,
+    plugins: SharedPluginEngine,
+) -> Router {
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
         web_dist: None,
         auth_enabled,
         cookie_secure: false,
+        plugins,
     };
     Router::new()
         .nest("/api", api_router())
@@ -1965,5 +2028,6 @@ pub fn test_app_router(db: Db, web_dist: WebDistOverride) -> Router {
         web_dist,
         auth_enabled: false,
         cookie_secure: false,
+        plugins: PluginEngine::shared_empty(),
     })
 }

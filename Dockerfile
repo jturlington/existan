@@ -13,7 +13,7 @@ RUN npm run build
 FROM rust:1-slim AS builder
 WORKDIR /src
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+  && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
   && rm -rf /var/lib/apt/lists/*
 
 COPY server-rs/ ./server-rs/

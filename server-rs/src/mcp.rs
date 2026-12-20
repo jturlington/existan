@@ -7,7 +7,10 @@
 use crate::console::{actor_label, emit_event};
 use crate::db::{Db, DbError};
 use crate::metrics::parse_metrics_days;
-use crate::models::{clamp_claim_ttl, CardWriteBody, RequestActor, AGENT_TOKEN_PREFIX};
+use crate::models::{clamp_claim_ttl, Card, CardWriteBody, RequestActor, AGENT_TOKEN_PREFIX};
+use crate::plugins::{
+    check_before_card_claim, check_before_card_create, check_before_card_move,
+};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -121,6 +124,13 @@ fn domain_error_payload(err: &DbError) -> (Value, bool) {
         | DbError::Conflict(m)
         | DbError::Unauthorized(m)
         | DbError::Forbidden(m) => (json!({ "error": m }), true),
+        DbError::PluginRejected { plugin, reason } => (
+            json!({
+                "error": reason,
+                "plugin": plugin,
+            }),
+            true,
+        ),
         DbError::Sqlite(e) => {
             tracing::error!("mcp sqlite error: {e}");
             (json!({ "error": "Internal server error." }), true)
@@ -271,6 +281,36 @@ fn handle_tools_call(state: &AppState, actor: &RequestActor, id: Value, params: 
     }
 }
 
+fn mcp_claim_next_respecting_plugins(
+    state: &AppState,
+    project_id: i64,
+    column_id: Option<&str>,
+    work_type: Option<&str>,
+    actor: &RequestActor,
+    ttl: i64,
+) -> Result<Option<Card>, DbError> {
+    let candidates =
+        with_db_mcp(state, |db| db.list_claimable_cards(project_id, column_id, work_type))?;
+    for candidate in candidates {
+        let allowed = with_db_mcp(state, |db| {
+            match check_before_card_claim(&state.plugins, db, actor, &candidate) {
+                Ok(()) => Ok(true),
+                Err(DbError::PluginRejected { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !allowed {
+            continue;
+        }
+        match with_db_mcp(state, |db| db.claim_card(candidate.id, actor, ttl)) {
+            Ok((card, _)) => return Ok(Some(card)),
+            Err(DbError::ClaimConflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 fn dispatch_tool(
     state: &AppState,
     actor: &RequestActor,
@@ -323,6 +363,9 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid create_card arguments: {e}"))
             })?;
+            with_db_mcp(state, |db| {
+                check_before_card_create(&state.plugins, db, actor, &body)
+            })?;
             let card = with_db_mcp(state, |db| db.create_card_as(&body, actor))?;
             Ok(json!({ "card": card }))
         }
@@ -347,6 +390,9 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(patch_args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid update_card arguments: {e}"))
             })?;
+            with_db_mcp(state, |db| {
+                check_before_card_move(&state.plugins, db, actor, card_id, &body)
+            })?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
             Ok(json!({ "card": card }))
         }
@@ -365,6 +411,9 @@ fn dispatch_tool(
                 via: Some("mcp".into()),
                 ..Default::default()
             };
+            with_db_mcp(state, |db| {
+                check_before_card_move(&state.plugins, db, actor, card_id, &body)
+            })?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
             Ok(json!({ "card": card }))
         }
@@ -388,6 +437,10 @@ fn dispatch_tool(
             }
             let card_id = require_i64(&args, "card_id")?;
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
+            with_db_mcp(state, |db| {
+                let card = db.get_card(card_id)?;
+                check_before_card_claim(&state.plugins, db, actor, &card)
+            })?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
             Ok(json!({ "card": card, "renewed": renewed }))
@@ -412,9 +465,9 @@ fn dispatch_tool(
             let column_id = args.get("column_id").and_then(|v| v.as_str());
             let work_type = args.get("work_type").and_then(|v| v.as_str());
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
-            let card = with_db_mcp(state, |db| {
-                db.claim_next_card(project_id, column_id, work_type, actor, ttl)
-            })?;
+            let card = mcp_claim_next_respecting_plugins(
+                state, project_id, column_id, work_type, actor, ttl,
+            )?;
             Ok(json!({
                 "claimed": card.is_some(),
                 "card": card

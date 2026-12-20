@@ -72,7 +72,12 @@ export type CreateInviteResult = {
 
 async function readError(resp: Response): Promise<string> {
   try {
-    const data = (await resp.json()) as { error?: string; message?: string };
+    const data = (await resp.json()) as {
+      error?: string;
+      message?: string;
+      plugin?: string;
+    };
+    // Prefer the server's exact `error` string (including HTTP 422 plugin gates).
     if (data && typeof data.error === "string" && data.error.trim()) {
       return data.error;
     }

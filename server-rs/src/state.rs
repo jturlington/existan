@@ -1,6 +1,7 @@
 //! Shared Axum application state.
 
 use crate::db::Db;
+use crate::plugins::SharedPluginEngine;
 use crate::static_files::WebDistOverride;
 use std::sync::{Arc, Mutex};
 
@@ -11,4 +12,5 @@ pub struct AppState {
     pub web_dist: WebDistOverride,
     pub auth_enabled: bool,
     pub cookie_secure: bool,
+    pub plugins: SharedPluginEngine,
 }

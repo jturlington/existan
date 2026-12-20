@@ -1,6 +1,7 @@
 use existan::auth::AuthConfig;
 use existan::console::{self, print_banner, BannerInfo};
 use existan::import::{import_help, parse_import_args, run_import};
+use existan::plugins::PluginEngine;
 use existan::routes::{app_router, open_db, resolve_web_dist};
 use existan::state::AppState;
 use existan::static_files::web_source_label;
@@ -55,6 +56,7 @@ fn print_help() {
            EXISTAN_PORT            Bind port (default: 8765)\n\
            EXISTAN_AUTH            1/true force auth; 0/false force open; unset=auto by host\n\
            EXISTAN_COOKIE_SECURE   1 to force Secure session cookies\n\
+           EXISTAN_PLUGINS_DIR     Lua plugins directory (default: ./plugins)\n\
            NO_COLOR              Disable ANSI colors\n\
            FORCE_COLOR           Force ANSI colors even when not a TTY\n\
          \n\
@@ -138,11 +140,13 @@ async fn run_server() {
         tracing::info!(auth_enabled = true, "local SQLite auth enabled");
     }
 
+    let plugins = PluginEngine::shared_from_env();
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
         web_dist,
         auth_enabled: auth.enabled,
         cookie_secure: auth.cookie_secure,
+        plugins,
     };
     let app = app_router(state);
 
