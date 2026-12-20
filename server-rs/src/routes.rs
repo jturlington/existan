@@ -17,10 +17,10 @@ use crate::models::{
     ReorderProjectsBody, RequestActor, AGENT_TOKEN_PREFIX, LOCAL_USER_EMAIL, LOCAL_USER_ID,
 };
 use crate::plugins::{
-    build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx, build_after_move_ctx,
-    build_after_release_ctx, check_before_card_claim, check_before_card_create,
-    check_before_card_move, fire_after_hooks, PluginEngine, SharedPluginEngine,
-    EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE,
+    actor_context, build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx,
+    build_after_move_ctx, build_after_release_ctx, check_before_card_claim,
+    check_before_card_create, check_before_card_move, fire_after_hooks, PluginEngine,
+    SharedPluginEngine, EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE,
     EVENT_AFTER_CARD_RELEASE, EVENT_AFTER_COMMENT_CREATE,
 };
 use crate::webhooks::{
@@ -33,10 +33,11 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::body::Bytes;
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -139,6 +140,11 @@ fn api_router() -> Router<AppState> {
             "/custom-fields/{id}",
             patch(patch_custom_field).delete(delete_custom_field),
         )
+        .route(
+            "/plugins/{plugin}/{*path}",
+            any(plugin_http_route),
+        )
+        .route("/plugins/{plugin}", any(plugin_http_route_root))
 }
 
 pub fn app_router(state: AppState) -> Router {
@@ -620,6 +626,232 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "engine": "rust-sqlite",
         "journal_mode": journal,
     }))
+}
+
+async fn plugin_http_route_root(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+    Path(plugin): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    dispatch_plugin_http(
+        &state,
+        &actor,
+        &plugin,
+        "/",
+        &method,
+        &headers,
+        uri.query(),
+        &body,
+    )
+}
+
+async fn plugin_http_route(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+    Path((plugin, path)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    dispatch_plugin_http(
+        &state,
+        &actor,
+        &plugin,
+        &path,
+        &method,
+        &headers,
+        uri.query(),
+        &body,
+    )
+}
+
+fn dispatch_plugin_http(
+    state: &AppState,
+    actor: &RequestActor,
+    plugin: &str,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &Bytes,
+) -> Result<Response, ApiError> {
+    if !plugin
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError(DbError::BadRequest("Invalid plugin name.".into())));
+    }
+
+    let found = {
+        let guard = state
+            .plugins
+            .lock()
+            .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+        if !guard.has_http_route(plugin, method.as_str(), path) {
+            return Err(ApiError(DbError::NotFound(format!(
+                "Plugin route not found: {method} /api/plugins/{plugin}{path}"
+            ))));
+        }
+        guard
+            .find_http_route(plugin, method.as_str(), path)
+            .map_err(|e| ApiError(DbError::NotFound(e)))?
+    };
+
+    let (handler, lua) = found;
+    let actor_json = with_db(state, |db| Ok(actor_context(db, actor)))?;
+    let query_map = parse_query_map(query);
+    let header_map = header_map_to_json(headers);
+    let body_value = parse_plugin_request_body(headers, body);
+
+    let req = json!({
+        "method": method.as_str(),
+        "path": path,
+        "query": query_map,
+        "body": body_value,
+        "headers": header_map,
+        "actor": actor_json,
+    });
+
+    let result = PluginEngine::with_active_engine_shared(&state.plugins, || {
+        PluginEngine::invoke_http_route(plugin, &lua, &handler, &req)
+    });
+
+    match result {
+        Ok(resp) => Ok(plugin_http_response_to_axum(resp)),
+        Err(msg) => {
+            if let Ok(mut guard) = state.plugins.lock() {
+                guard.record_error(plugin, &format!("http_route error: {msg}"));
+            }
+            Err(ApiError(DbError::BadRequest(msg)))
+        }
+    }
+}
+
+fn parse_query_map(query: Option<&str>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("");
+        let key = urlencoding_decode(key);
+        let val = urlencoding_decode(val);
+        out.insert(key, Value::String(val));
+    }
+    out
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &s[i + 1..i + 3];
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn header_map_to_json(headers: &HeaderMap) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in headers.iter() {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.to_string(), Value::String(s.to_string()));
+        }
+    }
+    out
+}
+
+fn parse_plugin_request_body(headers: &HeaderMap, body: &Bytes) -> Value {
+    if body.is_empty() {
+        return Value::Null;
+    }
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    if is_json {
+        serde_json::from_slice(body).unwrap_or_else(|_| {
+            Value::String(String::from_utf8_lossy(body).into_owned())
+        })
+    } else {
+        Value::String(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
+fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Response {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    for (k, v) in &resp.headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::try_from(k.as_str()),
+            axum::http::HeaderValue::try_from(v.as_str()),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    if resp.is_json {
+        if builder
+            .headers_ref()
+            .and_then(|h| h.get(axum::http::header::CONTENT_TYPE))
+            .is_none()
+        {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+        }
+        let bytes = serde_json::to_vec(&resp.body).unwrap_or_else(|_| b"{}".to_vec());
+        builder.body(axum::body::Body::from(bytes)).unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "response build failed").into_response()
+        })
+    } else {
+        let text = match resp.body {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        if builder
+            .headers_ref()
+            .and_then(|h| h.get(axum::http::header::CONTENT_TYPE))
+            .is_none()
+        {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8");
+        }
+        builder.body(axum::body::Body::from(text)).unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "response build failed").into_response()
+        })
+    }
 }
 
 async fn auth_me(
@@ -2112,12 +2344,21 @@ pub fn test_router_with_plugins(
 
 /// Build a test router that loads Lua plugins from `plugins_dir` against a shared DB.
 pub fn test_router_with_plugins_dir(db: Db, plugins_dir: &std::path::Path) -> Router {
+    test_router_with_plugins_dir_auth(db, plugins_dir, false)
+}
+
+/// Same as [`test_router_with_plugins_dir`] with optional auth enforcement.
+pub fn test_router_with_plugins_dir_auth(
+    db: Db,
+    plugins_dir: &std::path::Path,
+    auth_enabled: bool,
+) -> Router {
     let db = Arc::new(Mutex::new(db));
     let plugins = PluginEngine::shared_from_dir(plugins_dir, db.clone());
     let state = AppState {
         db,
         web_dist: None,
-        auth_enabled: false,
+        auth_enabled,
         cookie_secure: false,
         plugins,
     };

@@ -1,25 +1,31 @@
-//! `existan.*` Lua API: log/on, cards, comments, projects, kv.
+//! `existan.*` Lua API: log/on, cards, comments, projects, kv, mcp_tool, route, http.
 
 use super::context::{
     build_after_comment_ctx, build_after_move_ctx, card_context, column_context, plugin_actor,
     project_context,
 };
 use super::{
-    json_to_lua, known_events, lua_to_json_full, schedule_after_from_mutation, SharedDb,
-    SharedPluginEngine, EVENT_AFTER_CARD_MOVE, EVENT_AFTER_COMMENT_CREATE,
+    is_builtin_mcp_tool, json_to_lua, known_events, lua_to_json_full, normalize_plugin_route_path,
+    schedule_after_from_mutation, with_paused_guards, McpToolSpec, RegisteredHttpRoute,
+    RegisteredMcpTool, SharedDb, SharedPluginEngine, EVENT_AFTER_CARD_MOVE,
+    EVENT_AFTER_COMMENT_CREATE, PLUGIN_HTTP_MAX_BODY_BYTES, PLUGIN_HTTP_TIMEOUT_SECS,
 };
 use crate::console::emit_event;
 use crate::db::Db;
 use crate::models::CardWriteBody;
-use mlua::{Function, Lua, Table, Value as LuaValue};
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use mlua::{Function, Lua, MultiValue, Table, Value as LuaValue};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub fn install_existan_api(
     lua: &Lua,
     plugin_id: &str,
     hooks: Arc<Mutex<HashMap<String, Vec<Function>>>>,
+    mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>>,
+    http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>>,
+    load_warnings: Arc<Mutex<VecDeque<String>>>,
     db: Option<SharedDb>,
     _engine: Option<SharedPluginEngine>,
 ) -> mlua::Result<()> {
@@ -78,6 +84,15 @@ pub fn install_existan_api(
         existan.set("on", on_fn)?;
     }
 
+    // existan.mcp_tool
+    install_mcp_tool_api(lua, &existan, plugin_id, mcp_tools, load_warnings.clone())?;
+
+    // existan.route
+    install_route_api(lua, &existan, plugin_id, http_routes, load_warnings)?;
+
+    // existan.http.request (always available; gated by allowlist at call time)
+    install_http_api(lua, &existan)?;
+
     if let Some(db) = db {
         install_cards_api(lua, &existan, plugin_id, db.clone())?;
         install_comments_api(lua, &existan, plugin_id, db.clone())?;
@@ -97,6 +112,278 @@ where
         .lock()
         .map_err(|_| mlua::Error::runtime("database lock poisoned"))?;
     f(&guard).map_err(mlua::Error::runtime)
+}
+
+fn install_mcp_tool_api(
+    lua: &Lua,
+    existan: &Table,
+    plugin_id: &str,
+    mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>>,
+    load_warnings: Arc<Mutex<VecDeque<String>>>,
+) -> mlua::Result<()> {
+    let plugin_id = plugin_id.to_string();
+    let mcp_tool = lua.create_function(move |lua, (spec, handler): (Table, Function)| {
+        let name: String = spec
+            .get::<Option<String>>("name")?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| mlua::Error::runtime("mcp_tool requires spec.name"))?;
+        let name = name.trim().to_string();
+        let description: String = spec
+            .get::<Option<String>>("description")?
+            .unwrap_or_default();
+        let input_schema = match spec.get::<LuaValue>("input_schema")? {
+            LuaValue::Nil => json!({"type": "object", "properties": {}}),
+            other => lua_to_json_full(lua, other)?,
+        };
+
+        if is_builtin_mcp_tool(&name) {
+            let msg = format!(
+                "mcp_tool '{name}' collides with a built-in MCP tool; registration ignored"
+            );
+            emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
+            if let Ok(mut w) = load_warnings.lock() {
+                w.push_back(msg);
+            }
+            return Ok(());
+        }
+
+        let mut guard = mcp_tools
+            .lock()
+            .map_err(|_| mlua::Error::runtime("plugin mcp tool registry poisoned"))?;
+        if guard.contains_key(&name) {
+            let msg = format!("mcp_tool '{name}' already registered; ignoring duplicate");
+            emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
+            if let Ok(mut w) = load_warnings.lock() {
+                w.push_back(msg);
+            }
+            return Ok(());
+        }
+        guard.insert(
+            name.clone(),
+            RegisteredMcpTool {
+                spec: McpToolSpec {
+                    name,
+                    description,
+                    input_schema,
+                },
+                handler,
+            },
+        );
+        Ok(())
+    })?;
+    existan.set("mcp_tool", mcp_tool)?;
+    Ok(())
+}
+
+fn install_route_api(
+    lua: &Lua,
+    existan: &Table,
+    plugin_id: &str,
+    http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>>,
+    load_warnings: Arc<Mutex<VecDeque<String>>>,
+) -> mlua::Result<()> {
+    let plugin_id = plugin_id.to_string();
+    let route_fn = lua.create_function(move |_lua, (method, path, handler): (String, String, Function)| {
+        let method = method.trim().to_ascii_uppercase();
+        if !matches!(
+            method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            return Err(mlua::Error::runtime(format!(
+                "unsupported HTTP method '{method}' (plugin {plugin_id})"
+            )));
+        }
+        let path = normalize_plugin_route_path(&path).map_err(mlua::Error::runtime)?;
+        let mut guard = http_routes
+            .lock()
+            .map_err(|_| mlua::Error::runtime("plugin route registry poisoned"))?;
+        if guard
+            .iter()
+            .any(|r| r.method == method && r.path == path)
+        {
+            let msg = format!("route {method} {path} already registered; ignoring duplicate");
+            emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
+            if let Ok(mut w) = load_warnings.lock() {
+                w.push_back(msg);
+            }
+            return Ok(());
+        }
+        guard.push(RegisteredHttpRoute {
+            method,
+            path,
+            handler,
+        });
+        Ok(())
+    })?;
+    existan.set("route", route_fn)?;
+    Ok(())
+}
+
+fn install_http_api(lua: &Lua, existan: &Table) -> mlua::Result<()> {
+    let http = lua.create_table()?;
+    let request = lua.create_function(|lua, opts: Table| -> mlua::Result<MultiValue> {
+        let url: String = match opts.get::<Option<String>>("url")? {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                return dual_nil_err(lua, "http.request requires opts.url");
+            }
+        };
+        let method = opts
+            .get::<Option<String>>("method")?
+            .unwrap_or_else(|| "GET".into())
+            .trim()
+            .to_ascii_uppercase();
+        if !matches!(
+            method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            return dual_nil_err(lua, &format!("unsupported HTTP method '{method}'"));
+        }
+
+        let headers = match opts.get::<LuaValue>("headers")? {
+            LuaValue::Nil => Map::new(),
+            other => match lua_to_json_full(lua, other)? {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            },
+        };
+
+        let body = match opts.get::<LuaValue>("body")? {
+            LuaValue::Nil => None,
+            LuaValue::String(s) => Some(s.to_string_lossy().into_bytes()),
+            other => {
+                let v = lua_to_json_full(lua, other)?;
+                Some(serde_json::to_vec(&v).unwrap_or_default())
+            }
+        };
+
+        with_paused_guards(lua, || {
+            match perform_plugin_http_request(&url, &method, &headers, body.as_deref()) {
+                Ok(resp) => {
+                    let v = json_to_lua(lua, &resp)?;
+                    Ok(MultiValue::from_vec(vec![v]))
+                }
+                Err(msg) => dual_nil_err(lua, &msg),
+            }
+        })
+    })?;
+    http.set("request", request)?;
+    existan.set("http", http)?;
+    Ok(())
+}
+
+fn dual_nil_err(lua: &Lua, msg: &str) -> mlua::Result<MultiValue> {
+    let s = lua.create_string(msg)?;
+    Ok(MultiValue::from_vec(vec![
+        LuaValue::Nil,
+        LuaValue::String(s),
+    ]))
+}
+
+fn perform_plugin_http_request(
+    url: &str,
+    method: &str,
+    headers: &Map<String, Value>,
+    body: Option<&[u8]>,
+) -> Result<Value, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    if !host_allowed(&parsed) {
+        return Err(
+            "HTTP host not allowed (configure EXISTAN_PLUGIN_HTTP_ALLOWLIST)".into(),
+        );
+    }
+
+    let method = method.to_string();
+    let url = url.to_string();
+    let header_pairs: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect();
+    let body = body.map(|b| b.to_vec());
+
+    let handle = std::thread::spawn(move || -> Result<Value, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(PLUGIN_HTTP_TIMEOUT_SECS))
+                .user_agent("existan-plugins/1.0")
+                .build()
+                .map_err(|e| e.to_string())?;
+
+            let mut builder = match method.as_str() {
+                "GET" => client.get(&url),
+                "POST" => client.post(&url),
+                "PUT" => client.put(&url),
+                "PATCH" => client.patch(&url),
+                "DELETE" => client.delete(&url),
+                other => return Err(format!("unsupported HTTP method '{other}'")),
+            };
+            for (k, v) in &header_pairs {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            if let Some(b) = body {
+                builder = builder.body(b);
+            }
+
+            let resp = builder.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let mut resp_headers = Map::new();
+            for (k, v) in resp.headers().iter() {
+                if let Ok(s) = v.to_str() {
+                    resp_headers.insert(k.to_string(), Value::String(s.to_string()));
+                }
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            if bytes.len() > PLUGIN_HTTP_MAX_BODY_BYTES {
+                return Err(format!(
+                    "HTTP response body exceeds {PLUGIN_HTTP_MAX_BODY_BYTES} bytes"
+                ));
+            }
+            let body_str = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(json!({
+                "status": status,
+                "body": body_str,
+                "headers": resp_headers,
+            }))
+        })
+    });
+
+    handle
+        .join()
+        .map_err(|_| "HTTP request thread panicked".to_string())?
+}
+
+fn host_allowed(url: &reqwest::Url) -> bool {
+    let allowlist = match std::env::var("EXISTAN_PLUGIN_HTTP_ALLOWLIST") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return false,
+    };
+    let entries: Vec<String> = allowlist
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.iter().any(|e| e == "*") {
+        return true;
+    }
+    let host = match url.host_str() {
+        Some(h) => h.to_ascii_lowercase(),
+        None => return false,
+    };
+    let host_port = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    entries.iter().any(|entry| {
+        if entry.contains(':') {
+            entry == &host_port
+        } else {
+            entry == &host
+        }
+    })
 }
 
 fn install_cards_api(
@@ -318,11 +605,6 @@ fn table_to_card_patch(lua: &Lua, patch: &Table) -> mlua::Result<CardWriteBody> 
     if let Ok(v) = patch.get::<LuaValue>("tags") {
         if let LuaValue::Table(t) = v {
             let mut tag_ids = Vec::new();
-            // Accept array of tag name strings — resolved later via tag_ids if UUIDs,
-            // or we convert names by storing as temporary handling in update.
-            // Prefer names: expand into tag_ids after lookup in update path.
-            // For simplicity: if string looks like uuid use as id; else leave names
-            // by using a custom path. Spec says tags cleanly — use names via add_tag style.
             let len = t.raw_len();
             if len > 0 {
                 for i in 1..=len {
@@ -330,7 +612,6 @@ fn table_to_card_patch(lua: &Lua, patch: &Table) -> mlua::Result<CardWriteBody> 
                         tag_ids.push(s);
                     }
                 }
-                // Store names as tag_ids; patch_card expects ids. Resolve in dedicated branch:
                 body.tag_ids = Some(tag_ids);
             }
         }
@@ -345,7 +626,6 @@ fn install_comments_api(
     plugin_id: &str,
     db: SharedDb,
 ) -> mlua::Result<()> {
-    // existan.comments.add — also expose as cards helper? Spec: existan.comments.add
     let comments = lua.create_table()?;
     let plugin_id = plugin_id.to_string();
     let add = lua.create_function(move |lua, (card_id, body): (i64, String)| {

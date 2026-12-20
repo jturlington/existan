@@ -11,8 +11,9 @@ use crate::models::{clamp_claim_ttl, Card, CardWriteBody, RequestActor, AGENT_TO
 use crate::plugins::{
     build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx, build_after_move_ctx,
     build_after_release_ctx, check_before_card_claim, check_before_card_create,
-    check_before_card_move, fire_after_hooks, EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE,
-    EVENT_AFTER_CARD_MOVE, EVENT_AFTER_CARD_RELEASE, EVENT_AFTER_COMMENT_CREATE,
+    check_before_card_move, fire_after_hooks, PluginEngine, EVENT_AFTER_CARD_CLAIM,
+    EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE, EVENT_AFTER_CARD_RELEASE,
+    EVENT_AFTER_COMMENT_CREATE,
 };
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -243,7 +244,13 @@ pub async fn mcp_post(
             )
         }
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if let Ok(guard) = state.plugins.lock() {
+                tools.extend(guard.plugin_mcp_tool_definitions());
+            }
+            rpc_result(id, json!({ "tools": tools }))
+        }
         "tools/call" => handle_tools_call(&state, &actor, id, params),
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         _ => rpc_error(id, -32601, &format!("Method not found: {method}")),
@@ -557,8 +564,28 @@ fn dispatch_tool(
             with_db_mcp(state, |db| db.project_flow_metrics(project_id, days))
         }
         "" => Err(DbError::BadRequest("Tool name is required.".into())),
-        other => Err(DbError::BadRequest(format!("Unknown tool: {other}"))),
+        other => call_plugin_mcp_tool(state, actor, other, args),
     }
+}
+
+fn call_plugin_mcp_tool(
+    state: &AppState,
+    actor: &RequestActor,
+    name: &str,
+    args: Value,
+) -> Result<Value, DbError> {
+    let found = state
+        .plugins
+        .lock()
+        .map_err(|_| DbError::BadRequest("Plugin engine lock poisoned.".into()))?
+        .find_plugin_mcp_tool(name);
+    let Some((plugin_id, handler, lua)) = found else {
+        return Err(DbError::BadRequest(format!("Unknown tool: {name}")));
+    };
+    PluginEngine::with_active_engine_shared(&state.plugins, || {
+        PluginEngine::invoke_plugin_mcp_tool(&plugin_id, &lua, &handler, &args, actor)
+            .map_err(DbError::BadRequest)
+    })
 }
 
 fn require_i64(args: &Value, key: &str) -> Result<i64, DbError> {

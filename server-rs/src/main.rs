@@ -57,6 +57,7 @@ fn print_help() {
            EXISTAN_AUTH            1/true force auth; 0/false force open; unset=auto by host\n\
            EXISTAN_COOKIE_SECURE   1 to force Secure session cookies\n\
            EXISTAN_PLUGINS_DIR     Lua plugins directory (default: ./plugins)\n\
+           EXISTAN_PLUGIN_HTTP_ALLOWLIST  Comma-separated hosts for existan.http.request\n\
            NO_COLOR              Disable ANSI colors\n\
            FORCE_COLOR           Force ANSI colors even when not a TTY\n\
          \n\

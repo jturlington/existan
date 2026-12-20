@@ -1,4 +1,4 @@
-//! Lua 5.4 plugin loader, flow gates, after-hooks, board API, and KV store.
+//! Lua 5.4 plugin loader, flow gates, after-hooks, board API, KV, MCP tools, routes, HTTP.
 //!
 //! Plugins live under `EXISTAN_PLUGINS_DIR` (default `./plugins`).
 
@@ -9,7 +9,7 @@ pub use context::*;
 
 use crate::console::emit_event;
 use crate::db::{Db, DbError};
-use crate::models::CardWriteBody;
+use crate::models::{CardWriteBody, RequestActor};
 use api::install_existan_api;
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table,
@@ -29,10 +29,17 @@ pub const PLUGIN_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const PLUGIN_INSTRUCTION_LIMIT: u64 = 500_000;
 /// Soft wall-clock budget checked from the instruction hook (~250 ms).
 pub const PLUGIN_TIMEOUT_MS: u128 = 250;
+/// Longer budget for MCP tools / HTTP routes (may call outbound HTTP).
+pub const PLUGIN_EXT_INSTRUCTION_LIMIT: u64 = 2_000_000;
+pub const PLUGIN_EXT_TIMEOUT_MS: u128 = 15_000;
 /// Max nested after-hook depth (plugin mutations scheduling further after_*).
 pub const MAX_AFTER_HOOK_DEPTH: u32 = 3;
 /// Cap recent runtime errors retained per plugin.
 pub const MAX_RECENT_ERRORS: usize = 32;
+/// Outbound HTTP response body cap for `existan.http.request`.
+pub const PLUGIN_HTTP_MAX_BODY_BYTES: usize = 256 * 1024;
+/// Outbound HTTP request timeout.
+pub const PLUGIN_HTTP_TIMEOUT_SECS: u64 = 5;
 
 pub const EVENT_BEFORE_CARD_CREATE: &str = "before_card_create";
 pub const EVENT_BEFORE_CARD_MOVE: &str = "before_card_move";
@@ -63,7 +70,26 @@ thread_local! {
     static IN_AFTER_HOOK: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_AFTER: RefCell<Vec<(String, Value)>> = const { RefCell::new(Vec::new()) };
     static ACTIVE_ENGINE: RefCell<Option<SharedPluginEngine>> = const { RefCell::new(None) };
+    static INVOCATION_TIMEOUT_MS: Cell<u128> = const { Cell::new(PLUGIN_TIMEOUT_MS) };
+    static INVOCATION_INSTRUCTION_LIMIT: Cell<u64> = const { Cell::new(PLUGIN_INSTRUCTION_LIMIT) };
 }
+
+/// Built-in MCP tool names — plugin tools must not collide with these.
+pub const BUILTIN_MCP_TOOL_NAMES: &[&str] = &[
+    "list_projects",
+    "list_columns",
+    "list_cards",
+    "get_card",
+    "create_card",
+    "update_card",
+    "move_card",
+    "add_comment",
+    "claim_card",
+    "release_card",
+    "claim_next_card",
+    "list_custom_fields",
+    "get_metrics",
+];
 
 #[derive(Debug, Clone)]
 pub struct PluginReject {
@@ -76,8 +102,39 @@ pub struct PluginMeta {
     pub id: String,
     pub filename: String,
     pub hooks: Vec<String>,
+    pub mcp_tools: Vec<String>,
+    pub http_routes: Vec<String>,
     pub load_error: Option<String>,
     pub recent_errors: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct McpToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct RegisteredMcpTool {
+    pub(crate) spec: McpToolSpec,
+    pub(crate) handler: Function,
+}
+
+#[derive(Clone)]
+pub(crate) struct RegisteredHttpRoute {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) handler: Function,
+}
+
+/// Result of dispatching a plugin HTTP route.
+#[derive(Debug, Clone)]
+pub struct PluginHttpResponse {
+    pub status: u16,
+    pub body: Value,
+    pub headers: HashMap<String, String>,
+    pub is_json: bool,
 }
 
 struct LoadedPlugin {
@@ -85,6 +142,8 @@ struct LoadedPlugin {
     filename: String,
     lua: Lua,
     hooks: HashMap<String, Vec<Function>>,
+    mcp_tools: HashMap<String, RegisteredMcpTool>,
+    http_routes: Vec<RegisteredHttpRoute>,
     load_error: Option<String>,
     recent_errors: VecDeque<String>,
 }
@@ -205,6 +264,28 @@ impl PluginEngine {
             out.plugins.push(loaded);
         }
 
+        // Deduplicate MCP tool names across plugins (first loaded wins).
+        let mut claimed: std::collections::HashSet<String> = BUILTIN_MCP_TOOL_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for plugin in &mut out.plugins {
+            let names: Vec<String> = plugin.mcp_tools.keys().cloned().collect();
+            for name in names {
+                if !claimed.insert(name.clone()) {
+                    plugin.mcp_tools.remove(&name);
+                    let msg = format!(
+                        "mcp_tool '{name}' already registered by another plugin; ignored"
+                    );
+                    emit_event("[PLUGIN]", format!("[{}] [error] {msg}", plugin.id));
+                    if plugin.recent_errors.len() >= MAX_RECENT_ERRORS {
+                        plugin.recent_errors.pop_front();
+                    }
+                    plugin.recent_errors.push_back(msg);
+                }
+            }
+        }
+
         out
     }
 
@@ -223,10 +304,158 @@ impl PluginEngine {
                     keys.sort();
                     keys
                 },
+                mcp_tools: {
+                    let mut keys: Vec<String> = p.mcp_tools.keys().cloned().collect();
+                    keys.sort();
+                    keys
+                },
+                http_routes: {
+                    let mut keys: Vec<String> = p
+                        .http_routes
+                        .iter()
+                        .map(|r| format!("{} {}", r.method, r.path))
+                        .collect();
+                    keys.sort();
+                    keys
+                },
                 load_error: p.load_error.clone(),
                 recent_errors: p.recent_errors.iter().cloned().collect(),
             })
             .collect()
+    }
+
+    /// MCP tool definitions contributed by plugins (excludes built-ins).
+    pub fn plugin_mcp_tool_definitions(&self) -> Vec<Value> {
+        let mut tools = Vec::new();
+        for plugin in &self.plugins {
+            if plugin.load_error.is_some() {
+                continue;
+            }
+            let mut names: Vec<_> = plugin.mcp_tools.keys().cloned().collect();
+            names.sort();
+            for name in names {
+                if let Some(tool) = plugin.mcp_tools.get(&name) {
+                    tools.push(json!({
+                        "name": tool.spec.name,
+                        "description": tool.spec.description,
+                        "inputSchema": tool.spec.input_schema,
+                    }));
+                }
+            }
+        }
+        tools
+    }
+
+    /// Whether any plugin registered this MCP tool name.
+    pub fn has_plugin_mcp_tool(&self, name: &str) -> bool {
+        self.plugins.iter().any(|p| {
+            p.load_error.is_none() && p.mcp_tools.contains_key(name)
+        })
+    }
+
+    /// Look up a plugin MCP tool handler (clone) without invoking it.
+    pub fn find_plugin_mcp_tool(
+        &self,
+        name: &str,
+    ) -> Option<(String, Function, Lua)> {
+        for plugin in &self.plugins {
+            if plugin.load_error.is_some() {
+                continue;
+            }
+            if let Some(tool) = plugin.mcp_tools.get(name) {
+                return Some((
+                    plugin.id.clone(),
+                    tool.handler.clone(),
+                    plugin.lua.clone(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Invoke a previously looked-up plugin MCP tool. Do not hold the engine lock.
+    pub fn invoke_plugin_mcp_tool(
+        plugin_id: &str,
+        lua: &Lua,
+        handler: &Function,
+        args: &Value,
+        actor: &RequestActor,
+    ) -> Result<Value, String> {
+        let ctx = json!({
+            "actor": {
+                "id": actor.id,
+                "name": actor.name,
+                "role": actor.role,
+                "is_agent": actor.is_agent(),
+            }
+        });
+        with_ext_invocation_limits(|| {
+            invoke_lua_handler_two_args(lua, handler, args, &ctx, plugin_id, "mcp_tool")
+        })
+    }
+
+    /// Look up a plugin HTTP route handler without invoking it.
+    pub fn find_http_route(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        path: &str,
+    ) -> Result<(Function, Lua), String> {
+        let method = method.to_ascii_uppercase();
+        let path = normalize_plugin_route_path(path)?;
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id && p.load_error.is_none())
+            .ok_or_else(|| format!("Unknown plugin '{plugin_id}'"))?;
+        let route = plugin
+            .http_routes
+            .iter()
+            .find(|r| r.method == method && r.path == path)
+            .ok_or_else(|| format!("No route {method} {path} on plugin '{plugin_id}'"))?;
+        Ok((route.handler.clone(), plugin.lua.clone()))
+    }
+
+    /// Invoke a previously looked-up HTTP route. Do not hold the engine lock.
+    pub fn invoke_http_route(
+        plugin_id: &str,
+        lua: &Lua,
+        handler: &Function,
+        req: &Value,
+    ) -> Result<PluginHttpResponse, String> {
+        let result = with_ext_invocation_limits(|| {
+            invoke_lua_handler_one_arg(lua, handler, req, plugin_id, "http_route")
+        })?;
+        Ok(interpret_http_handler_result(result))
+    }
+
+    /// Run `f` with this engine marked active (for nested after-hooks from board APIs).
+    pub fn with_active_engine_shared<R, F>(engine: &SharedPluginEngine, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        ACTIVE_ENGINE.with(|slot| {
+            *slot.borrow_mut() = Some(engine.clone());
+        });
+        let out = f();
+        ACTIVE_ENGINE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        out
+    }
+
+    pub fn has_http_route(&self, plugin_id: &str, method: &str, path: &str) -> bool {
+        let Ok(path) = normalize_plugin_route_path(path) else {
+            return false;
+        };
+        let method = method.to_ascii_uppercase();
+        self.plugins.iter().any(|p| {
+            p.id == plugin_id
+                && p.load_error.is_none()
+                && p.http_routes
+                    .iter()
+                    .any(|r| r.method == method && r.path == path)
+        })
     }
 
     pub fn loaded_ok_count(&self) -> usize {
@@ -466,80 +695,83 @@ fn load_plugin_file(
         .unwrap_or("unknown")
         .to_string();
 
+    let fail = |id: String, filename: String, lua: Lua, err: String| LoadedPlugin {
+        id,
+        filename,
+        lua,
+        hooks: HashMap::new(),
+        mcp_tools: HashMap::new(),
+        http_routes: Vec::new(),
+        load_error: Some(err),
+        recent_errors: VecDeque::new(),
+    };
+
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
-            return LoadedPlugin {
-                id,
-                filename,
-                lua: blank_lua(),
-                hooks: HashMap::new(),
-                load_error: Some(format!("read error: {e}")),
-                recent_errors: VecDeque::new(),
-            };
+            return fail(id, filename, blank_lua(), format!("read error: {e}"));
         }
     };
 
     let lua = match create_sandbox() {
         Ok(l) => l,
         Err(e) => {
-            return LoadedPlugin {
+            return fail(
                 id,
                 filename,
-                lua: blank_lua(),
-                hooks: HashMap::new(),
-                load_error: Some(format!("sandbox init failed: {e}")),
-                recent_errors: VecDeque::new(),
-            };
+                blank_lua(),
+                format!("sandbox init failed: {e}"),
+            );
         }
     };
 
     let hooks: Arc<Mutex<HashMap<String, Vec<Function>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mcp_tools: Arc<Mutex<HashMap<String, RegisteredMcpTool>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let http_routes: Arc<Mutex<Vec<RegisteredHttpRoute>>> = Arc::new(Mutex::new(Vec::new()));
+    let load_warnings: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
 
-    if let Err(e) = install_existan_api(&lua, &id, hooks.clone(), db, engine) {
-        return LoadedPlugin {
-            id,
-            filename,
-            lua,
-            hooks: HashMap::new(),
-            load_error: Some(format!("API install failed: {e}")),
-            recent_errors: VecDeque::new(),
-        };
+    if let Err(e) = install_existan_api(
+        &lua,
+        &id,
+        hooks.clone(),
+        mcp_tools.clone(),
+        http_routes.clone(),
+        load_warnings.clone(),
+        db,
+        engine,
+    ) {
+        return fail(id, filename, lua, format!("API install failed: {e}"));
     }
 
     if let Err(e) = apply_invocation_guards(&lua) {
-        return LoadedPlugin {
-            id,
-            filename,
-            lua,
-            hooks: HashMap::new(),
-            load_error: Some(format!("guard setup failed: {e}")),
-            recent_errors: VecDeque::new(),
-        };
+        return fail(id, filename, lua, format!("guard setup failed: {e}"));
     }
 
     let exec = lua.load(&source).set_name(format!("@{filename}")).exec();
     clear_invocation_guards(&lua);
 
     if let Err(e) = exec {
-        return LoadedPlugin {
-            id,
-            filename,
-            lua,
-            hooks: HashMap::new(),
-            load_error: Some(format!("load error: {e}")),
-            recent_errors: VecDeque::new(),
-        };
+        return fail(id, filename, lua, format!("load error: {e}"));
     }
 
     let registered = hooks.lock().map(|g| g.clone()).unwrap_or_default();
+    let registered_mcp = mcp_tools.lock().map(|g| g.clone()).unwrap_or_default();
+    let registered_routes = http_routes.lock().map(|g| g.clone()).unwrap_or_default();
+    let recent_errors = load_warnings
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     LoadedPlugin {
         id,
         filename,
         lua,
         hooks: registered,
+        mcp_tools: registered_mcp,
+        http_routes: registered_routes,
         load_error: None,
-        recent_errors: VecDeque::new(),
+        recent_errors,
     }
 }
 
@@ -587,14 +819,16 @@ pub(crate) fn known_events() -> &'static [&'static str] {
 }
 
 fn apply_invocation_guards(lua: &Lua) -> mlua::Result<()> {
+    let timeout_ms = INVOCATION_TIMEOUT_MS.get();
+    let instruction_limit = INVOCATION_INSTRUCTION_LIMIT.get();
     let _ = lua.set_memory_limit(PLUGIN_MEMORY_LIMIT_BYTES)?;
     let start = Instant::now();
-    let remaining = AtomicU64::new(PLUGIN_INSTRUCTION_LIMIT);
+    let remaining = AtomicU64::new(instruction_limit);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(64),
         move |_lua, _debug| {
             let left = remaining.fetch_sub(64, Ordering::Relaxed);
-            if left <= 64 || start.elapsed().as_millis() >= PLUGIN_TIMEOUT_MS {
+            if left <= 64 || start.elapsed().as_millis() >= timeout_ms {
                 return Err(mlua::Error::runtime(
                     "plugin execution aborted: instruction/timeout limit exceeded",
                 ));
@@ -608,6 +842,162 @@ fn apply_invocation_guards(lua: &Lua) -> mlua::Result<()> {
 fn clear_invocation_guards(lua: &Lua) {
     let _ = lua.remove_hook();
     let _ = lua.set_memory_limit(0);
+}
+
+/// Temporarily pause Lua instruction hooks (e.g. during blocking outbound HTTP).
+pub(crate) fn with_paused_guards<R, F>(lua: &Lua, f: F) -> mlua::Result<R>
+where
+    F: FnOnce() -> mlua::Result<R>,
+{
+    clear_invocation_guards(lua);
+    let result = f();
+    let _ = apply_invocation_guards(lua);
+    result
+}
+
+fn with_ext_invocation_limits<R, F>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let prev_timeout = INVOCATION_TIMEOUT_MS.get();
+    let prev_instr = INVOCATION_INSTRUCTION_LIMIT.get();
+    INVOCATION_TIMEOUT_MS.set(PLUGIN_EXT_TIMEOUT_MS);
+    INVOCATION_INSTRUCTION_LIMIT.set(PLUGIN_EXT_INSTRUCTION_LIMIT);
+    let out = f();
+    INVOCATION_TIMEOUT_MS.set(prev_timeout);
+    INVOCATION_INSTRUCTION_LIMIT.set(prev_instr);
+    out
+}
+
+fn invoke_lua_handler_two_args(
+    lua: &Lua,
+    handler: &Function,
+    args: &Value,
+    ctx: &Value,
+    plugin_id: &str,
+    kind: &str,
+) -> Result<Value, String> {
+    apply_invocation_guards(lua).map_err(|e| format!("guard setup failed: {e}"))?;
+    let args_lua = json_to_lua(lua, args).map_err(|e| e.to_string())?;
+    let ctx_lua = json_to_lua(lua, ctx).map_err(|e| e.to_string())?;
+    let result = handler.call::<MultiValue>((args_lua, ctx_lua));
+    clear_invocation_guards(lua);
+    interpret_handler_result(lua, plugin_id, kind, result)
+}
+
+fn invoke_lua_handler_one_arg(
+    lua: &Lua,
+    handler: &Function,
+    arg: &Value,
+    plugin_id: &str,
+    kind: &str,
+) -> Result<Value, String> {
+    apply_invocation_guards(lua).map_err(|e| format!("guard setup failed: {e}"))?;
+    let arg_lua = json_to_lua(lua, arg).map_err(|e| e.to_string())?;
+    let result = handler.call::<MultiValue>(arg_lua);
+    clear_invocation_guards(lua);
+    interpret_handler_result(lua, plugin_id, kind, result)
+}
+
+fn interpret_handler_result(
+    lua: &Lua,
+    plugin_id: &str,
+    kind: &str,
+    result: mlua::Result<MultiValue>,
+) -> Result<Value, String> {
+    let values = match result {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(format!("{kind} error in plugin '{plugin_id}': {e}"));
+        }
+    };
+    let mut iter = values.into_iter();
+    let first = iter.next().unwrap_or(LuaValue::Nil);
+    match first {
+        LuaValue::Nil => {
+            let err = match iter.next() {
+                Some(LuaValue::String(s)) => s.to_string_lossy(),
+                Some(other) => match lua_to_json_full(lua, other) {
+                    Ok(Value::String(s)) => s,
+                    Ok(v) => v.to_string(),
+                    Err(_) => "plugin handler returned nil".into(),
+                },
+                None => "plugin handler returned nil".into(),
+            };
+            Err(err)
+        }
+        other => lua_to_json_full(lua, other).map_err(|e| e.to_string()),
+    }
+}
+
+fn interpret_http_handler_result(body: Value) -> PluginHttpResponse {
+    match body {
+        Value::Object(mut map) => {
+            let status = map
+                .remove("status")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .min(999) as u16;
+            let headers = match map.remove("headers") {
+                Some(Value::Object(h)) => h
+                    .into_iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                    .collect(),
+                _ => HashMap::new(),
+            };
+            let (body, is_json) = match map.remove("body") {
+                Some(Value::String(s)) => (Value::String(s), false),
+                Some(other) => (other, true),
+                None => {
+                    // Treat remaining object fields as body if no explicit body key,
+                    // otherwise empty object.
+                    if map.is_empty() {
+                        (Value::Object(serde_json::Map::new()), true)
+                    } else {
+                        (Value::Object(map), true)
+                    }
+                }
+            };
+            PluginHttpResponse {
+                status,
+                body,
+                headers,
+                is_json,
+            }
+        }
+        Value::String(s) => PluginHttpResponse {
+            status: 200,
+            body: Value::String(s),
+            headers: HashMap::new(),
+            is_json: false,
+        },
+        other => PluginHttpResponse {
+            status: 200,
+            body: other,
+            headers: HashMap::new(),
+            is_json: true,
+        },
+    }
+}
+
+pub(crate) fn normalize_plugin_route_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok("/".into());
+    }
+    let with_slash = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    if with_slash.contains("..") || with_slash.contains('\\') {
+        return Err("invalid plugin route path".into());
+    }
+    Ok(with_slash)
+}
+
+pub(crate) fn is_builtin_mcp_tool(name: &str) -> bool {
+    BUILTIN_MCP_TOOL_NAMES.contains(&name)
 }
 
 pub(crate) fn json_to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
