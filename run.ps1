@@ -7,7 +7,8 @@ param(
     [switch]$NoPull,
     [string]$HostAddress = "127.0.0.1",
     [int]$Port = 8765,
-    [string]$DbPath = ""
+    [string]$DbPath = "",
+    [string]$PluginsDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -194,6 +195,18 @@ if ($DbPath -eq "") {
 $env:EXISTAN_DB_PATH = $DbPath
 $env:EXISTAN_HOST = $HostAddress
 $env:EXISTAN_PORT = [string]$Port
+
+if ($PluginsDir -ne "") {
+    if (-not [System.IO.Path]::IsPathRooted($PluginsDir)) {
+        $PluginsDir = Join-Path $PWD.Path $PluginsDir
+    }
+    $env:EXISTAN_PLUGINS_DIR = $PluginsDir
+    Write-Log -Level "INFO" -Message ("EXISTAN_PLUGINS_DIR = {0} (-PluginsDir)" -f $env:EXISTAN_PLUGINS_DIR)
+} elseif (Test-Path Env:EXISTAN_PLUGINS_DIR) {
+    Write-Log -Level "INFO" -Message ("EXISTAN_PLUGINS_DIR = {0} (from environment)" -f $env:EXISTAN_PLUGINS_DIR)
+} else {
+    Write-Log -Level "INFO" -Message "EXISTAN_PLUGINS_DIR unset (default ./plugins relative to the process cwd)."
+}
 
 if ($DevWebDist) {
     $webDist = Join-Path $PWD.Path "web\dist"

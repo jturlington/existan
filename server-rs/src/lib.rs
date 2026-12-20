@@ -6,6 +6,7 @@ pub mod import;
 pub mod mcp;
 pub mod metrics;
 pub mod models;
+pub mod plugins;
 pub mod routes;
 pub mod state;
 pub mod static_files;

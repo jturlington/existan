@@ -497,6 +497,40 @@ export function buildMcpConfigJson(origin: string, token: string): string {
   );
 }
 
+export type PluginErrorEntry = {
+  timestamp: string;
+  context: string;
+  message: string;
+};
+
+export type PluginMcpToolMeta = {
+  name: string;
+  description: string;
+};
+
+export type PluginRouteMeta = {
+  method: string;
+  path: string;
+  full_path: string;
+};
+
+export type PluginInfo = {
+  name: string;
+  path: string;
+  status: "loaded" | "error" | string;
+  hooks: string[];
+  mcp_tools: PluginMcpToolMeta[];
+  routes: PluginRouteMeta[];
+  load_error?: string | null;
+  recent_errors: PluginErrorEntry[];
+};
+
+export type PluginsStatus = {
+  plugins_dir: string | null;
+  http_allowlist: string[];
+  plugins: PluginInfo[];
+};
+
 /** Ready-to-paste onboarding prompt for a newly created (or generic) agent. */
 export function buildAgentOnboardingPrompt(opts: {
   agentName: string;

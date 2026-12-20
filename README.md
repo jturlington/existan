@@ -22,6 +22,7 @@
   <p>
     <a href="#quick-start">Quick Start</a> ·
     <a href="#connect-an-ai-agent">Connect an Agent</a> ·
+    <a href="#lua-plugins">Lua Plugins</a> ·
     <a href="#how-it-works">How It Works</a> ·
     <a href="#configuration">Configuration</a>
   </p>
@@ -56,6 +57,12 @@ Running multiple AI agents alongside humans on a normal Kanban board quickly tur
     <td width="33%" valign="top">
       <h3>Single-Binary Board</h3>
       <p>Embedded SolidJS UI, bundled SQLite WAL, Datadog-style <code>field:value</code> search, custom metadata, subtasks/dependencies, flow metrics, Argon2id auth/roles, HMAC webhooks, and WCAG 2.1 AA dark &amp; light themes.</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="3" valign="top">
+      <h3>Lua 5.4 Plugins</h3>
+      <p>Sandboxed <code>before_*</code> / <code>after_*</code> hooks, board APIs, per-plugin SQLite KV, custom MCP tools &amp; HTTP routes, hot-reload from the Plugins modal. Starters in <a href="plugins/examples/"><code>plugins/examples/</code></a> — full reference in <a href="docs/plugins.md"><code>docs/plugins.md</code></a>.</p>
     </td>
   </tr>
 </table>
@@ -151,6 +158,18 @@ Full REST surface: [docs/agent-api.md](docs/agent-api.md).
 
 </details>
 
+## Lua Plugins
+
+Extend Existan with sandboxed Lua 5.4 scripts — WIP limits, Done gates, agent claim policy, auto-triage, audit trails, and custom MCP/HTTP endpoints.
+
+```bash
+export EXISTAN_PLUGINS_DIR=./plugins/examples
+# then start the server; open Plugins in the top bar to inspect & reload
+```
+
+- Starter library: [`plugins/examples/`](plugins/examples/) (seventeen ready-to-run scripts)
+- Developer reference: [`docs/plugins.md`](docs/plugins.md)
+
 ## Configuration
 
 <details>
@@ -166,6 +185,8 @@ Full REST surface: [docs/agent-api.md](docs/agent-api.md).
 | `EXISTAN_AUTH` | *(auto)* | `1` force login · `0` force open · unset = auth off on loopback |
 | `EXISTAN_COOKIE_SECURE` | *(auto)* | `1` force Secure cookies (or `X-Forwarded-Proto: https`) |
 | `EXISTAN_WEB_DIST` | *(unset)* | Disk UI override; else embedded `web/dist` |
+| `EXISTAN_PLUGINS_DIR` | `./plugins` | Directory of sandboxed `*.lua` plugins |
+| `EXISTAN_PLUGIN_HTTP_ALLOWLIST` | *(unset)* | Comma-separated hosts / `host:port` / `*` for plugin outbound HTTP (off when unset) |
 | `NO_COLOR` | *(unset)* | Disable ANSI logs |
 | `FORCE_COLOR` | *(unset)* | Force ANSI logs |
 

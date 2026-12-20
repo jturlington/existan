@@ -7,7 +7,14 @@
 use crate::console::{actor_label, emit_event};
 use crate::db::{Db, DbError};
 use crate::metrics::parse_metrics_days;
-use crate::models::{clamp_claim_ttl, CardWriteBody, RequestActor, AGENT_TOKEN_PREFIX};
+use crate::models::{clamp_claim_ttl, Card, CardWriteBody, RequestActor, AGENT_TOKEN_PREFIX};
+use crate::plugins::{
+    build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx, build_after_move_ctx,
+    build_after_release_ctx, check_before_card_claim, check_before_card_create,
+    check_before_card_move, fire_after_hooks, PluginEngine, EVENT_AFTER_CARD_CLAIM,
+    EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE, EVENT_AFTER_CARD_RELEASE,
+    EVENT_AFTER_COMMENT_CREATE,
+};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -121,6 +128,13 @@ fn domain_error_payload(err: &DbError) -> (Value, bool) {
         | DbError::Conflict(m)
         | DbError::Unauthorized(m)
         | DbError::Forbidden(m) => (json!({ "error": m }), true),
+        DbError::PluginRejected { plugin, reason } => (
+            json!({
+                "error": reason,
+                "plugin": plugin,
+            }),
+            true,
+        ),
         DbError::Sqlite(e) => {
             tracing::error!("mcp sqlite error: {e}");
             (json!({ "error": "Internal server error." }), true)
@@ -230,7 +244,13 @@ pub async fn mcp_post(
             )
         }
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let mut tools = tool_definitions();
+            if let Ok(guard) = state.plugins.lock() {
+                tools.extend(guard.plugin_mcp_tool_definitions());
+            }
+            rpc_result(id, json!({ "tools": tools }))
+        }
         "tools/call" => handle_tools_call(&state, &actor, id, params),
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         _ => rpc_error(id, -32601, &format!("Method not found: {method}")),
@@ -269,6 +289,44 @@ fn handle_tools_call(state: &AppState, actor: &RequestActor, id: Value, params: 
             tool_text_result(id, payload, is_error)
         }
     }
+}
+
+fn mcp_claim_next_respecting_plugins(
+    state: &AppState,
+    project_id: i64,
+    column_id: Option<&str>,
+    work_type: Option<&str>,
+    actor: &RequestActor,
+    ttl: i64,
+) -> Result<Option<Card>, DbError> {
+    let candidates =
+        with_db_mcp(state, |db| db.list_claimable_cards(project_id, column_id, work_type))?;
+    for candidate in candidates {
+        let allowed = match check_before_card_claim(&state.plugins, &state.db, actor, &candidate)
+        {
+            Ok(()) => true,
+            Err(DbError::PluginRejected { .. }) => false,
+            Err(e) => return Err(e),
+        };
+        if !allowed {
+            continue;
+        }
+        match with_db_mcp(state, |db| db.claim_card(candidate.id, actor, ttl)) {
+            Ok((card, _)) => {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+                }
+                return Ok(Some(card));
+            }
+            Err(DbError::ClaimConflict { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 fn dispatch_tool(
@@ -323,7 +381,15 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid create_card arguments: {e}"))
             })?;
+            check_before_card_create(&state.plugins, &state.db, actor, &body)?;
             let card = with_db_mcp(state, |db| db.create_card_as(&body, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let to_column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_create_ctx(db, actor, &project, &card, &to_column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CREATE, ctx);
+            }
             Ok(json!({ "card": card }))
         }
         "update_card" => {
@@ -347,7 +413,19 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(patch_args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid update_card arguments: {e}"))
             })?;
+            let before = with_db_mcp(state, |db| db.get_card(card_id))?;
+            check_before_card_move(&state.plugins, &state.db, actor, card_id, &body)?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
+            if before.column_id != card.column_id {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let from = db.get_column(before.column_id.as_deref().unwrap_or(""))?;
+                    let to = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_move_ctx(db, actor, &project, &card, &from, &to))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+                }
+            }
             Ok(json!({ "card": card }))
         }
         "move_card" => {
@@ -365,7 +443,19 @@ fn dispatch_tool(
                 via: Some("mcp".into()),
                 ..Default::default()
             };
+            let before = with_db_mcp(state, |db| db.get_card(card_id))?;
+            check_before_card_move(&state.plugins, &state.db, actor, card_id, &body)?;
             let card = with_db_mcp(state, |db| db.patch_card_as(card_id, &body, actor))?;
+            if before.column_id != card.column_id {
+                if let Ok(ctx) = with_db_mcp(state, |db| {
+                    let project = db.get_project(card.project_id.unwrap_or(0))?;
+                    let from = db.get_column(before.column_id.as_deref().unwrap_or(""))?;
+                    let to = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                    Ok(build_after_move_ctx(db, actor, &project, &card, &from, &to))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+                }
+            }
             Ok(json!({ "card": card }))
         }
         "add_comment" => {
@@ -378,6 +468,13 @@ fn dispatch_tool(
             let body_text = require_str(&args, "body")?;
             let comment =
                 with_db_mcp(state, |db| db.create_comment_as(card_id, body_text, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let card = db.get_card(card_id)?;
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                Ok(build_after_comment_ctx(db, actor, &project, &card, &comment))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_COMMENT_CREATE, ctx);
+            }
             Ok(json!({ "comment": comment }))
         }
         "claim_card" => {
@@ -388,8 +485,17 @@ fn dispatch_tool(
             }
             let card_id = require_i64(&args, "card_id")?;
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
+            let card = with_db_mcp(state, |db| db.get_card(card_id))?;
+            check_before_card_claim(&state.plugins, &state.db, actor, &card)?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+            }
             Ok(json!({ "card": card, "renewed": renewed }))
         }
         "release_card" => {
@@ -400,6 +506,13 @@ fn dispatch_tool(
             }
             let card_id = require_i64(&args, "card_id")?;
             let card = with_db_mcp(state, |db| db.release_card(card_id, actor))?;
+            if let Ok(ctx) = with_db_mcp(state, |db| {
+                let project = db.get_project(card.project_id.unwrap_or(0))?;
+                let column = db.get_column(card.column_id.as_deref().unwrap_or(""))?;
+                Ok(build_after_release_ctx(db, actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_RELEASE, ctx);
+            }
             Ok(json!({ "card": card }))
         }
         "claim_next_card" => {
@@ -412,9 +525,9 @@ fn dispatch_tool(
             let column_id = args.get("column_id").and_then(|v| v.as_str());
             let work_type = args.get("work_type").and_then(|v| v.as_str());
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
-            let card = with_db_mcp(state, |db| {
-                db.claim_next_card(project_id, column_id, work_type, actor, ttl)
-            })?;
+            let card = mcp_claim_next_respecting_plugins(
+                state, project_id, column_id, work_type, actor, ttl,
+            )?;
             Ok(json!({
                 "claimed": card.is_some(),
                 "card": card
@@ -442,8 +555,28 @@ fn dispatch_tool(
             with_db_mcp(state, |db| db.project_flow_metrics(project_id, days))
         }
         "" => Err(DbError::BadRequest("Tool name is required.".into())),
-        other => Err(DbError::BadRequest(format!("Unknown tool: {other}"))),
+        other => call_plugin_mcp_tool(state, actor, other, args),
     }
+}
+
+fn call_plugin_mcp_tool(
+    state: &AppState,
+    actor: &RequestActor,
+    name: &str,
+    args: Value,
+) -> Result<Value, DbError> {
+    let found = state
+        .plugins
+        .lock()
+        .map_err(|_| DbError::BadRequest("Plugin engine lock poisoned.".into()))?
+        .find_plugin_mcp_tool(name);
+    let Some((plugin_id, handler, lua)) = found else {
+        return Err(DbError::BadRequest(format!("Unknown tool: {name}")));
+    };
+    PluginEngine::with_active_engine_shared(&state.plugins, || {
+        PluginEngine::invoke_plugin_mcp_tool(&plugin_id, &lua, &handler, &args, actor)
+            .map_err(DbError::BadRequest)
+    })
 }
 
 fn require_i64(args: &Value, key: &str) -> Result<i64, DbError> {

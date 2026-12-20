@@ -16,6 +16,13 @@ use crate::models::{
     PatchSubtaskBody, PatchUserBody, ReorderColumnsBody, ReorderCustomFieldsBody,
     ReorderProjectsBody, RequestActor, AGENT_TOKEN_PREFIX, LOCAL_USER_EMAIL, LOCAL_USER_ID,
 };
+use crate::plugins::{
+    actor_context, build_after_claim_ctx, build_after_comment_ctx, build_after_create_ctx,
+    build_after_move_ctx, build_after_release_ctx, check_before_card_claim,
+    check_before_card_create, check_before_card_move, fire_after_hooks, PluginEngine,
+    SharedPluginEngine, EVENT_AFTER_CARD_CLAIM, EVENT_AFTER_CARD_CREATE, EVENT_AFTER_CARD_MOVE,
+    EVENT_AFTER_CARD_RELEASE, EVENT_AFTER_COMMENT_CREATE,
+};
 use crate::webhooks::{
     agent_matches_webhook_filters, build_webhook_payload, compact_json_bytes,
     deliver_webhook_with_retries, is_known_webhook_event,
@@ -26,10 +33,11 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::body::Bytes;
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -132,6 +140,13 @@ fn api_router() -> Router<AppState> {
             "/custom-fields/{id}",
             patch(patch_custom_field).delete(delete_custom_field),
         )
+        .route("/plugins", get(list_plugins))
+        .route("/plugins/reload", post(reload_plugins))
+        .route(
+            "/plugins/{plugin}/{*path}",
+            any(plugin_http_route),
+        )
+        .route("/plugins/{plugin}", any(plugin_http_route_root))
 }
 
 pub fn app_router(state: AppState) -> Router {
@@ -228,6 +243,14 @@ impl IntoResponse for ApiError {
                 })),
             )
                 .into_response(),
+            DbError::PluginRejected { plugin, reason } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": reason,
+                    "plugin": plugin,
+                })),
+            )
+                .into_response(),
             other => {
                 let (status, msg) = match other {
                     DbError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
@@ -235,6 +258,7 @@ impl IntoResponse for ApiError {
                     DbError::Conflict(m) => (StatusCode::CONFLICT, m.clone()),
                     DbError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m.clone()),
                     DbError::Forbidden(m) => (StatusCode::FORBIDDEN, m.clone()),
+                    DbError::PluginRejected { .. } => unreachable!(),
                     DbError::ClaimConflict { .. } => unreachable!(),
                     DbError::Sqlite(e) => {
                         tracing::error!("sqlite error: {e}");
@@ -259,6 +283,53 @@ where
         .lock()
         .map_err(|_| ApiError(DbError::BadRequest("Database lock poisoned.".into())))?;
     f(&db).map_err(ApiError::from)
+}
+
+/// Claim-next that skips cards rejected by `before_card_claim` and tries the next candidate.
+fn claim_next_respecting_plugins(
+    state: &AppState,
+    project_id: i64,
+    column_id: Option<&str>,
+    work_type: Option<&str>,
+    actor: &RequestActor,
+    ttl: i64,
+) -> Result<Option<Card>, ApiError> {
+    let candidates = with_db(state, |db| {
+        db.list_claimable_cards(project_id, column_id, work_type)
+    })?;
+    for candidate in candidates {
+        let allowed = match check_before_card_claim(&state.plugins, &state.db, actor, &candidate)
+        {
+            Ok(()) => true,
+            Err(DbError::PluginRejected { .. }) => false,
+            Err(e) => return Err(ApiError::from(e)),
+        };
+        if !allowed {
+            continue;
+        }
+        match with_db(state, |db| db.claim_card(candidate.id, actor, ttl)) {
+            Ok((card, _)) => {
+                if let Ok(ctx) = with_db(state, |db| {
+                    let project_id = card.project_id.ok_or_else(|| {
+                        DbError::BadRequest("Card has no project.".into())
+                    })?;
+                    let project = db.get_project(project_id)?;
+                    let col_id = card
+                        .column_id
+                        .as_deref()
+                        .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+                    let column = db.get_column(col_id)?;
+                    Ok(build_after_claim_ctx(db, actor, &project, &card, &column))
+                }) {
+                    fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
+                }
+                return Ok(Some(card));
+            }
+            Err(ApiError(DbError::ClaimConflict { .. })) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve agent bearer, session cookie (auth mode), or open-mode local admin.
@@ -556,6 +627,271 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "engine": "rust-sqlite",
         "journal_mode": journal,
     }))
+}
+
+/// GET /api/plugins — plugin registry status (any authenticated actor).
+async fn list_plugins(
+    State(state): State<AppState>,
+    AuthActor(_actor): AuthActor,
+) -> Result<impl IntoResponse, ApiError> {
+    let guard = state
+        .plugins
+        .lock()
+        .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+    Ok(Json(crate::plugins::plugins_status_json(&guard)))
+}
+
+/// POST /api/plugins/reload — hot-reload Lua plugins (admin user only).
+async fn reload_plugins(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin_user(&actor)?;
+    emit_event(
+        "[PLUGIN]",
+        format!(
+            "reload requested by {}",
+            actor_label(&actor.actor_type, &actor.name)
+        ),
+    );
+    let meta = PluginEngine::reload(&state.plugins, state.db.clone())
+        .map_err(|e| ApiError(DbError::BadRequest(e)))?;
+    let guard = state
+        .plugins
+        .lock()
+        .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+    let mut payload = crate::plugins::plugins_status_json(&guard);
+    // Ensure response reflects the just-reloaded metadata even if lock races.
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("plugins".into(), serde_json::to_value(meta).unwrap_or(json!([])));
+    }
+    Ok(Json(payload))
+}
+
+async fn plugin_http_route_root(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+    Path(plugin): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    dispatch_plugin_http(
+        &state,
+        &actor,
+        &plugin,
+        "/",
+        &method,
+        &headers,
+        uri.query(),
+        &body,
+    )
+}
+
+async fn plugin_http_route(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+    Path((plugin, path)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    dispatch_plugin_http(
+        &state,
+        &actor,
+        &plugin,
+        &path,
+        &method,
+        &headers,
+        uri.query(),
+        &body,
+    )
+}
+
+fn dispatch_plugin_http(
+    state: &AppState,
+    actor: &RequestActor,
+    plugin: &str,
+    path: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    body: &Bytes,
+) -> Result<Response, ApiError> {
+    if !plugin
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError(DbError::BadRequest("Invalid plugin name.".into())));
+    }
+
+    let found = {
+        let guard = state
+            .plugins
+            .lock()
+            .map_err(|_| ApiError(DbError::BadRequest("Plugin engine lock poisoned.".into())))?;
+        if !guard.has_http_route(plugin, method.as_str(), path) {
+            return Err(ApiError(DbError::NotFound(format!(
+                "Plugin route not found: {method} /api/plugins/{plugin}{path}"
+            ))));
+        }
+        guard
+            .find_http_route(plugin, method.as_str(), path)
+            .map_err(|e| ApiError(DbError::NotFound(e)))?
+    };
+
+    let (handler, lua) = found;
+    let actor_json = with_db(state, |db| Ok(actor_context(db, actor)))?;
+    let query_map = parse_query_map(query);
+    let header_map = header_map_to_json(headers);
+    let body_value = parse_plugin_request_body(headers, body);
+
+    let req = json!({
+        "method": method.as_str(),
+        "path": path,
+        "query": query_map,
+        "body": body_value,
+        "headers": header_map,
+        "actor": actor_json,
+    });
+
+    let result = PluginEngine::with_active_engine_shared(&state.plugins, || {
+        PluginEngine::invoke_http_route(plugin, &lua, &handler, &req)
+    });
+
+    match result {
+        Ok(resp) => Ok(plugin_http_response_to_axum(resp)),
+        Err(msg) => {
+            if let Ok(mut guard) = state.plugins.lock() {
+                guard.record_error(plugin, &format!("http_route error: {msg}"));
+            }
+            Err(ApiError(DbError::BadRequest(msg)))
+        }
+    }
+}
+
+fn parse_query_map(query: Option<&str>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("");
+        let key = urlencoding_decode(key);
+        let val = urlencoding_decode(val);
+        out.insert(key, Value::String(val));
+    }
+    out
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &s[i + 1..i + 3];
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn header_map_to_json(headers: &HeaderMap) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in headers.iter() {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.to_string(), Value::String(s.to_string()));
+        }
+    }
+    out
+}
+
+fn parse_plugin_request_body(headers: &HeaderMap, body: &Bytes) -> Value {
+    if body.is_empty() {
+        return Value::Null;
+    }
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    if is_json {
+        serde_json::from_slice(body).unwrap_or_else(|_| {
+            Value::String(String::from_utf8_lossy(body).into_owned())
+        })
+    } else {
+        Value::String(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
+fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Response {
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let mut builder = Response::builder().status(status);
+    for (k, v) in &resp.headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::try_from(k.as_str()),
+            axum::http::HeaderValue::try_from(v.as_str()),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    if resp.is_json {
+        if builder
+            .headers_ref()
+            .and_then(|h| h.get(axum::http::header::CONTENT_TYPE))
+            .is_none()
+        {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
+        }
+        let bytes = serde_json::to_vec(&resp.body).unwrap_or_else(|_| b"{}".to_vec());
+        builder.body(axum::body::Body::from(bytes)).unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "response build failed").into_response()
+        })
+    } else {
+        let text = match resp.body {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        if builder
+            .headers_ref()
+            .and_then(|h| h.get(axum::http::header::CONTENT_TYPE))
+            .is_none()
+        {
+            builder = builder.header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8");
+        }
+        builder.body(axum::body::Body::from(text)).unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "response build failed").into_response()
+        })
+    }
 }
 
 async fn auth_me(
@@ -1243,6 +1579,8 @@ async fn create_card(
     Json(body): Json<CardWriteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    check_before_card_create(&state.plugins, &state.db, &actor, &body)
+        .map_err(ApiError::from)?;
     let card = with_db(&state, |db| db.create_card_as(&body, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1253,6 +1591,20 @@ async fn create_card(
             actor_label(&actor.actor_type, &actor.name)
         ),
     );
+    if let Ok(ctx) = with_db(&state, |db| {
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        let col_id = card
+            .column_id
+            .as_deref()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let to_column = db.get_column(col_id)?;
+        Ok(build_after_create_ctx(db, &actor, &project, &card, &to_column))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CREATE, ctx);
+    }
     spawn_card_webhooks(state.clone(), "card.created", card.clone(), actor, None);
     Ok((StatusCode::CREATED, Json(json!({ "card": card }))))
 }
@@ -1267,8 +1619,14 @@ async fn patch_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    check_before_card_move(&state.plugins, &state.db, &actor, id, &body)
+        .map_err(ApiError::from)?;
     let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
+    let from_column = before
+        .column_id
+        .as_ref()
+        .and_then(|cid| with_db(&state, |db| db.get_column(cid)).ok());
     let card = with_db(&state, |db| db.patch_card_as(id, &body, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     let moved = before.column_id != card.column_id;
@@ -1282,6 +1640,20 @@ async fn patch_card(
                 actor_label(&actor.actor_type, &actor.name)
             ),
         );
+        if let (Some(from_col), Some(to_id)) = (from_column.as_ref(), card.column_id.as_ref()) {
+            if let Ok(ctx) = with_db(&state, |db| {
+                let project_id = card.project_id.ok_or_else(|| {
+                    DbError::BadRequest("Card has no project.".into())
+                })?;
+                let project = db.get_project(project_id)?;
+                let to_column = db.get_column(to_id)?;
+                Ok(build_after_move_ctx(
+                    db, &actor, &project, &card, from_col, &to_column,
+                ))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_MOVE, ctx);
+            }
+        }
         spawn_card_webhooks(
             state.clone(),
             "card.moved",
@@ -1338,6 +1710,9 @@ async fn claim_card(
     }
     let ttl = clamp_claim_ttl(body.ok().and_then(|Json(b)| b.ttl_seconds));
     let who = actor_label(&actor.actor_type, &actor.name);
+    let card = with_db(&state, |db| db.get_card(id))?;
+    check_before_card_claim(&state.plugins, &state.db, &actor, &card)
+        .map_err(ApiError::from)?;
     match with_db(&state, |db| db.claim_card(id, &actor, ttl)) {
         Ok((card, renewed)) => {
             let key = card.display_key.as_deref().unwrap_or("?");
@@ -1351,6 +1726,20 @@ async fn claim_card(
                     "[CLAIM]",
                     format!("claim card={key} holder={who} ttl={ttl}s"),
                 );
+            }
+            if let Ok(ctx) = with_db(&state, |db| {
+                let project_id = card.project_id.ok_or_else(|| {
+                    DbError::BadRequest("Card has no project.".into())
+                })?;
+                let project = db.get_project(project_id)?;
+                let col_id = card
+                    .column_id
+                    .as_deref()
+                    .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+                let column = db.get_column(col_id)?;
+                Ok(build_after_claim_ctx(db, &actor, &project, &card, &column))
+            }) {
+                fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_CLAIM, ctx);
             }
             Ok(Json(json!({ "card": card })))
         }
@@ -1394,6 +1783,20 @@ async fn release_card(
             actor_label(&actor.actor_type, &actor.name)
         ),
     );
+    if let Ok(ctx) = with_db(&state, |db| {
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        let col_id = card
+            .column_id
+            .as_deref()
+            .ok_or_else(|| DbError::BadRequest("Card has no column.".into()))?;
+        let column = db.get_column(col_id)?;
+        Ok(build_after_release_ctx(db, &actor, &project, &card, &column))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_CARD_RELEASE, ctx);
+    }
     Ok(Json(json!({ "card": card })))
 }
 
@@ -1409,15 +1812,14 @@ async fn claim_next_card(
     }
     let body = body.ok().map(|Json(b)| b).unwrap_or_default();
     let ttl = clamp_claim_ttl(body.ttl_seconds);
-    let card = with_db(&state, |db| {
-        db.claim_next_card(
-            id,
-            body.column_id.as_deref(),
-            body.work_type.as_deref(),
-            &actor,
-            ttl,
-        )
-    })?;
+    let card = claim_next_respecting_plugins(
+        &state,
+        id,
+        body.column_id.as_deref(),
+        body.work_type.as_deref(),
+        &actor,
+        ttl,
+    )?;
     match card {
         Some(card) => {
             let key = card.display_key.as_deref().unwrap_or("?");
@@ -1525,6 +1927,16 @@ async fn create_comment(
     let comment = with_db(&state, |db| {
         db.create_comment_as(id, &body.body, &actor)
     })?;
+    if let Ok(ctx) = with_db(&state, |db| {
+        let card = db.get_card(id)?;
+        let project_id = card.project_id.ok_or_else(|| {
+            DbError::BadRequest("Card has no project.".into())
+        })?;
+        let project = db.get_project(project_id)?;
+        Ok(build_after_comment_ctx(db, &actor, &project, &card, &comment))
+    }) {
+        fire_after_hooks(&state.plugins, EVENT_AFTER_COMMENT_CREATE, ctx);
+    }
     Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))))
 }
 
@@ -1946,11 +2358,46 @@ pub fn test_router(db: Db) -> Router {
 }
 
 pub fn test_router_with_auth(db: Db, auth_enabled: bool) -> Router {
+    test_router_with_plugins(db, auth_enabled, PluginEngine::shared_empty())
+}
+
+pub fn test_router_with_plugins(
+    db: Db,
+    auth_enabled: bool,
+    plugins: SharedPluginEngine,
+) -> Router {
     let state = AppState {
         db: Arc::new(Mutex::new(db)),
         web_dist: None,
         auth_enabled,
         cookie_secure: false,
+        plugins,
+    };
+    Router::new()
+        .nest("/api", api_router())
+        .route("/mcp", axum::routing::get(mcp_get).post(mcp_post))
+        .with_state(state)
+}
+
+/// Build a test router that loads Lua plugins from `plugins_dir` against a shared DB.
+pub fn test_router_with_plugins_dir(db: Db, plugins_dir: &std::path::Path) -> Router {
+    test_router_with_plugins_dir_auth(db, plugins_dir, false)
+}
+
+/// Same as [`test_router_with_plugins_dir`] with optional auth enforcement.
+pub fn test_router_with_plugins_dir_auth(
+    db: Db,
+    plugins_dir: &std::path::Path,
+    auth_enabled: bool,
+) -> Router {
+    let db = Arc::new(Mutex::new(db));
+    let plugins = PluginEngine::shared_from_dir(plugins_dir, db.clone());
+    let state = AppState {
+        db,
+        web_dist: None,
+        auth_enabled,
+        cookie_secure: false,
+        plugins,
     };
     Router::new()
         .nest("/api", api_router())
@@ -1960,10 +2407,12 @@ pub fn test_router_with_auth(db: Db, auth_enabled: bool) -> Router {
 
 /// Full app router with embedded (or override) static assets — for SPA tests.
 pub fn test_app_router(db: Db, web_dist: WebDistOverride) -> Router {
+    let db = Arc::new(Mutex::new(db));
     app_router(AppState {
-        db: Arc::new(Mutex::new(db)),
+        db: db.clone(),
         web_dist,
         auth_enabled: false,
         cookie_secure: false,
+        plugins: PluginEngine::shared_empty(),
     })
 }

@@ -16,7 +16,7 @@ use crate::models::{
     Project, ProjectTag, RequestActor, WebhookDelivery, AGENT_TOKEN_PREFIX, LOCAL_USER_EMAIL,
     LOCAL_USER_ID,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
@@ -42,6 +42,9 @@ pub enum DbError {
         claimed_by_label: Option<String>,
         lease_expires_at: Option<String>,
     },
+    /// Lua plugin gate rejected the action (HTTP 422).
+    #[error("{reason}")]
+    PluginRejected { plugin: String, reason: String },
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
@@ -354,7 +357,17 @@ impl Db {
                UNIQUE (entity_type, key)
              );
              CREATE INDEX IF NOT EXISTS custom_field_definitions_entity_position_idx
-               ON custom_field_definitions (entity_type, position, id);",
+               ON custom_field_definitions (entity_type, position, id);
+
+             CREATE TABLE IF NOT EXISTS plugin_kv (
+               plugin_name TEXT NOT NULL,
+               key TEXT NOT NULL,
+               value TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               PRIMARY KEY (plugin_name, key)
+             );
+             CREATE INDEX IF NOT EXISTS plugin_kv_plugin_prefix_idx
+               ON plugin_kv (plugin_name, key);",
         )?;
         self.migrate_local_users_into_users()?;
         self.seed_local_user()?;
@@ -1131,7 +1144,7 @@ impl Db {
         Ok(())
     }
 
-    fn status_from_column(col: &BoardColumn) -> String {
+    pub fn status_from_column(col: &BoardColumn) -> String {
         match col.slug.as_deref() {
             Some("todo") | Some("in_progress") | Some("done") => {
                 return col.slug.clone().unwrap();
@@ -1145,7 +1158,17 @@ impl Db {
         }
     }
 
-    fn column_for_status(&self, project_id: i64, status: &str) -> DbResult<BoardColumn> {
+    /// Number of cards currently sitting in a column.
+    pub fn count_cards_in_column(&self, column_id: &str) -> DbResult<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM cards WHERE column_id = ?1",
+            params![column_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn column_for_status(&self, project_id: i64, status: &str) -> DbResult<BoardColumn> {
         if let Some(col) = self
             .conn
             .query_row(
@@ -1251,6 +1274,9 @@ impl Db {
     }
 
     fn actor_display_name(&self, actor_type: &str, actor_id: &str) -> DbResult<Option<String>> {
+        if let Some(plugin) = actor_id.strip_prefix("plugin:") {
+            return Ok(Some(format!("plugin:{plugin}")));
+        }
         if actor_type == "user" {
             let name: Option<String> = self
                 .conn
@@ -1340,6 +1366,184 @@ impl Db {
             )?;
         }
         Ok(())
+    }
+
+    /// Resolve a column by id, or by case-insensitive name within `project_id`.
+    pub fn find_column_id_or_name(
+        &self,
+        project_id: i64,
+        column_id_or_name: &str,
+    ) -> DbResult<BoardColumn> {
+        let raw = column_id_or_name.trim();
+        if raw.is_empty() {
+            return Err(DbError::BadRequest("column_id_or_name is required.".into()));
+        }
+        if let Ok(col) = self.get_column(raw) {
+            if col.project_id != project_id {
+                return Err(DbError::BadRequest(
+                    "column_id does not belong to project.".into(),
+                ));
+            }
+            return Ok(col);
+        }
+        let columns = self.list_columns(project_id)?;
+        let lower = raw.to_ascii_lowercase();
+        columns
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&lower) || c.name.to_ascii_lowercase() == lower)
+            .ok_or_else(|| DbError::NotFound(format!("Column '{raw}' not found.")))
+    }
+
+    /// Ensure a project tag exists (by name) and attach it to the card.
+    pub fn add_card_tag_by_name(
+        &self,
+        card_id: i64,
+        tag_name: &str,
+        color_hex: Option<&str>,
+    ) -> DbResult<Card> {
+        let card = self.get_card(card_id)?;
+        let project_id = card
+            .project_id
+            .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
+        let trimmed = tag_name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::BadRequest("Tag name is required.".into()));
+        }
+        let tag = match self
+            .list_tags(project_id)?
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+        {
+            Some(t) => t,
+            None => self.create_tag(project_id, trimmed, color_hex.unwrap_or("#64748b"))?,
+        };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO card_tags (card_id, tag_id) VALUES (?1, ?2)",
+            params![card_id, tag.id],
+        )?;
+        self.get_card(card_id)
+    }
+
+    pub fn remove_card_tag_by_name(&self, card_id: i64, tag_name: &str) -> DbResult<Card> {
+        let card = self.get_card(card_id)?;
+        let project_id = card
+            .project_id
+            .ok_or_else(|| DbError::BadRequest("Card has no project.".into()))?;
+        let trimmed = tag_name.trim();
+        if let Some(tag) = self
+            .list_tags(project_id)?
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(trimmed))
+        {
+            self.conn.execute(
+                "DELETE FROM card_tags WHERE card_id = ?1 AND tag_id = ?2",
+                params![card_id, tag.id],
+            )?;
+        }
+        self.get_card(card_id)
+    }
+
+    pub fn set_card_metadata_key(
+        &self,
+        card_id: i64,
+        key: &str,
+        value: Value,
+    ) -> DbResult<Card> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(DbError::BadRequest("metadata key is required.".into()));
+        }
+        let card = self.get_card(card_id)?;
+        let mut meta = card.metadata.clone();
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        meta.as_object_mut()
+            .ok_or_else(|| DbError::BadRequest("metadata must be an object.".into()))?
+            .insert(key.to_string(), value);
+        let now = Self::now();
+        self.conn.execute(
+            "UPDATE cards SET metadata = ?1, updated_at = ?2 WHERE id = ?3",
+            params![metadata_to_text(&meta), now, card_id],
+        )?;
+        self.get_card(card_id)
+    }
+
+    // --- Plugin KV ------------------------------------------------------------
+
+    pub const PLUGIN_KV_MAX_VALUE_BYTES: usize = 64 * 1024;
+
+    pub fn plugin_kv_get(&self, plugin_name: &str, key: &str) -> DbResult<Option<Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE plugin_name = ?1 AND key = ?2",
+                params![plugin_name, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s).unwrap_or(Value::String(s)))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn plugin_kv_set(&self, plugin_name: &str, key: &str, value: &Value) -> DbResult<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(DbError::BadRequest("kv key is required.".into()));
+        }
+        let encoded = serde_json::to_string(value)
+            .map_err(|e| DbError::BadRequest(format!("kv value not JSON-serializable: {e}")))?;
+        if encoded.len() > Self::PLUGIN_KV_MAX_VALUE_BYTES {
+            return Err(DbError::BadRequest(format!(
+                "kv value exceeds {} byte limit.",
+                Self::PLUGIN_KV_MAX_VALUE_BYTES
+            )));
+        }
+        let now = Self::now();
+        self.conn.execute(
+            "INSERT INTO plugin_kv (plugin_name, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(plugin_name, key) DO UPDATE SET
+               value = excluded.value,
+               updated_at = excluded.updated_at",
+            params![plugin_name, key, encoded, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn plugin_kv_delete(&self, plugin_name: &str, key: &str) -> DbResult<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM plugin_kv WHERE plugin_name = ?1 AND key = ?2",
+            params![plugin_name, key],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn plugin_kv_list(&self, plugin_name: &str, prefix: Option<&str>) -> DbResult<Vec<String>> {
+        let mut keys = Vec::new();
+        if let Some(prefix) = prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            let like = format!("{prefix}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT key FROM plugin_kv
+                 WHERE plugin_name = ?1 AND key LIKE ?2 ESCAPE '\\'
+                 ORDER BY key ASC",
+            )?;
+            let rows = stmt.query_map(params![plugin_name, like], |r| r.get(0))?;
+            for row in rows {
+                keys.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT key FROM plugin_kv WHERE plugin_name = ?1 ORDER BY key ASC",
+            )?;
+            let rows = stmt.query_map(params![plugin_name], |r| r.get(0))?;
+            for row in rows {
+                keys.push(row?);
+            }
+        }
+        Ok(keys)
     }
 
     fn validate_color_hex(color: &str) -> DbResult<()> {
@@ -1982,6 +2186,69 @@ impl Db {
         Ok(columns[0].clone())
     }
 
+    /// List claimable (unclaimed, non-blocked) cards in claim-next order.
+    pub fn list_claimable_cards(
+        &self,
+        project_id: i64,
+        column_id: Option<&str>,
+        work_type: Option<&str>,
+    ) -> DbResult<Vec<Card>> {
+        let _ = self.get_project(project_id)?;
+        let col = if let Some(cid) = column_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let col = self.get_column(cid)?;
+            if col.project_id != project_id {
+                return Err(DbError::BadRequest(
+                    "column_id does not belong to project.".into(),
+                ));
+            }
+            col
+        } else {
+            self.default_claim_column(project_id)?
+        };
+        if let Some(wt) = work_type {
+            Self::validate_work_type(wt)?;
+        }
+        let now = Self::now();
+        let mut ids: Vec<i64> = Vec::new();
+        if let Some(wt) = work_type.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM cards
+                 WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
+                   AND work_type = ?3
+                   AND (
+                     claimed_by IS NULL
+                     OR lease_expires_at IS NULL
+                     OR lease_expires_at <= ?4
+                   )
+                 ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_id, col.id, wt, now], |r| r.get(0))?;
+            for row in rows {
+                ids.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM cards
+                 WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
+                   AND (
+                     claimed_by IS NULL
+                     OR lease_expires_at IS NULL
+                     OR lease_expires_at <= ?3
+                   )
+                 ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_id, col.id, now], |r| r.get(0))?;
+            for row in rows {
+                ids.push(row?);
+            }
+        }
+        let mut cards = Vec::with_capacity(ids.len());
+        for id in ids {
+            cards.push(self.get_card(id)?);
+        }
+        Ok(cards)
+    }
+
     /// Atomically select + claim the next unclaimed non-blocked card in a column.
     /// Returns `Ok(None)` when nothing is available.
     pub fn claim_next_card(
@@ -1991,6 +2258,19 @@ impl Db {
         work_type: Option<&str>,
         actor: &RequestActor,
         ttl_seconds: i64,
+    ) -> DbResult<Option<Card>> {
+        self.claim_next_card_skipping(project_id, column_id, work_type, actor, ttl_seconds, &[])
+    }
+
+    /// Like [`Self::claim_next_card`], but skips card ids rejected by plugin gates.
+    pub fn claim_next_card_skipping(
+        &self,
+        project_id: i64,
+        column_id: Option<&str>,
+        work_type: Option<&str>,
+        actor: &RequestActor,
+        ttl_seconds: i64,
+        skip_ids: &[i64],
     ) -> DbResult<Option<Card>> {
         use crate::models::clamp_claim_ttl;
         let _ = self.get_project(project_id)?;
@@ -2019,42 +2299,45 @@ impl Db {
         // Exclusive reserved lock so concurrent claim-next callers serialize cleanly.
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> DbResult<Option<i64>> {
-            let card_id: Option<i64> =
+            let candidates: Vec<i64> =
                 if let Some(wt) = work_type.map(str::trim).filter(|s| !s.is_empty()) {
-                    self.conn
-                        .query_row(
-                            "SELECT id FROM cards
-                             WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
-                               AND work_type = ?3
-                               AND (
-                                 claimed_by IS NULL
-                                 OR lease_expires_at IS NULL
-                                 OR lease_expires_at <= ?4
-                               )
-                             ORDER BY position ASC, id ASC
-                             LIMIT 1",
-                            params![project_id, col.id, wt, now],
-                            |r| r.get(0),
-                        )
-                        .optional()?
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id FROM cards
+                         WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
+                           AND work_type = ?3
+                           AND (
+                             claimed_by IS NULL
+                             OR lease_expires_at IS NULL
+                             OR lease_expires_at <= ?4
+                           )
+                         ORDER BY position ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![project_id, col.id, wt, now], |r| r.get(0))?;
+                    let mut ids = Vec::new();
+                    for row in rows {
+                        ids.push(row?);
+                    }
+                    ids
                 } else {
-                    self.conn
-                        .query_row(
-                            "SELECT id FROM cards
-                             WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
-                               AND (
-                                 claimed_by IS NULL
-                                 OR lease_expires_at IS NULL
-                                 OR lease_expires_at <= ?3
-                               )
-                             ORDER BY position ASC, id ASC
-                             LIMIT 1",
-                            params![project_id, col.id, now],
-                            |r| r.get(0),
-                        )
-                        .optional()?
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id FROM cards
+                         WHERE project_id = ?1 AND column_id = ?2 AND is_blocked = 0
+                           AND (
+                             claimed_by IS NULL
+                             OR lease_expires_at IS NULL
+                             OR lease_expires_at <= ?3
+                           )
+                         ORDER BY position ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![project_id, col.id, now], |r| r.get(0))?;
+                    let mut ids = Vec::new();
+                    for row in rows {
+                        ids.push(row?);
+                    }
+                    ids
                 };
 
+            let card_id = candidates.into_iter().find(|id| !skip_ids.contains(id));
             let Some(cid) = card_id else {
                 return Ok(None);
             };
