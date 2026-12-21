@@ -34,6 +34,7 @@ Run many isolated Existan workspaces on one Ubuntu/Debian box. Each org gets its
 
 - Fresh Ubuntu 22.04+ / Debian 12+ server with a public IP
 - DNS wildcard: `*.boards.example.com` A/AAAA → the server (and `signup.` if you enable the provisioner)
+- Prefer a **wildcard DNS-01** certificate (Caddy / Let's Encrypt) for `*.boards.example.com` so each new org does not create a separate Certificate Transparency log entry that reveals the slug
 - Optional: Backblaze B2 bucket + application key (for continuous backups)
 
 ## One-command install
@@ -202,6 +203,8 @@ Auth: invite code (`PROVISIONER_INVITE_CODE`) and/or `Authorization: Bearer <PRO
 - `org.env` / `org.meta` are root-owned `0600`; `org.env` is parsed, never sourced
 - Caddy route updates are serialized with `flock`, written atomically, validated, and a failed reload is a hard error
 - Backup credentials only in `/etc/existan-host/b2.env` and host rclone config
+- With `EXISTAN_COOKIE_SECURE=1` (default on multi-org), sessions use the `__Host-existan_session` cookie (Secure, Path=/, no Domain). Prefer a registrable domain that is **not** on the Public Suffix List for `BASE_DOMAIN` (for example `boards.example.com`, not `*.github.io`) so cookie scope cannot cross unrelated tenants hosted on a PSL suffix
+- Cookie-authenticated mutating API calls require same-origin (`Origin` / `Sec-Fetch-Site`); agent Bearer tokens are unaffected
 
 ### Host resource quotas
 
