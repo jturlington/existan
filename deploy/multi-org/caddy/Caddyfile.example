@@ -2,10 +2,12 @@
 	email admin@example.com
 }
 
-# Optional: self-serve signup UI (provisioner on 127.0.0.1:8890)
+# Optional: self-serve signup UI. Only include when running the provisioner
+# (install.sh --enable-provisioner). The provisioner listens on a Unix socket;
+# the Caddy container bind-mounts /run/existan-provisioner read-only.
 signup.boards.example.com {
 	encode gzip
-	reverse_proxy 127.0.0.1:8890
+	reverse_proxy unix//run/existan-provisioner/provisioner.sock
 }
 
 # Per-org routes are written by existan-org into this directory:

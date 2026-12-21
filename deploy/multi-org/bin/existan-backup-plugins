@@ -29,24 +29,28 @@ if [ ! -d "$EXISTAN_ORGS_ROOT" ]; then
   exit 0
 fi
 
-log STEP "syncing org plugins -> ${REMOTE_NAME}:${BUCKET}/orgs/*/plugins/"
+log STEP "syncing org plugins -> ${REMOTE_NAME}:${BUCKET}/orgs/<uuid>/plugins/"
 
 synced=0
 for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
   [ -d "$slug_dir" ] || continue
+  [ ! -L "$slug_dir" ] || continue
   slug="$(basename "$slug_dir")"
   existan_slug_ok "$slug" || continue
   plugins="${slug_dir}/plugins"
   if [ ! -d "$plugins" ]; then
     continue
   fi
-  dest="${REMOTE_NAME}:${BUCKET}/orgs/${slug}/plugins"
+  uuid="$(existan_org_uuid "$slug")"
+  dest="${REMOTE_NAME}:${BUCKET}/orgs/${uuid}/plugins"
   log INFO "rclone sync ${plugins}/ -> ${dest}"
   existan_cmd_rclone sync "$plugins/" "$dest" \
     --fast-list \
     --transfers 4 \
     --checkers 8 \
     --log-level INFO
+  # NB: sync deletes remote files that vanished locally; use a delete-less /
+  # Object-Lock bucket key (see docs) so a compromised host cannot erase history.
   synced=$((synced + 1))
 done
 

@@ -3,6 +3,7 @@
 # Targets fresh Ubuntu/Debian. Supports flags, env vars, and --dry-run.
 # Pure ASCII. Honors NO_COLOR / FORCE_COLOR.
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -46,7 +47,12 @@ Options:
 
 Also honors env: BASE_DOMAIN, ACME_EMAIL, EXISTAN_IMAGE, EXISTAN_RUNTIME,
 B2_BUCKET, B2_REGION, B2_KEY_ID, B2_APPLICATION_KEY, PROVISIONER_INVITE_CODE,
-PROVISIONER_ADMIN_TOKEN.
+PROVISIONER_ADMIN_TOKEN, PROVISIONER_ALLOW_OPEN=1 (explicit open signup),
+EXISTAN_IMAGE_DIGEST (sha256:... pin), EXISTAN_RUNSC_RELEASE (default: latest),
+EXISTAN_LITESTREAM_SHA256 (fallback when no .sha256 asset), EXISTAN_CADDY_IMAGE.
+
+When PROVISIONER_INVITE_CODE is unset (and PROVISIONER_ALLOW_OPEN is not 1), a
+random invite code is generated into /etc/existan-host/provisioner.env.
 EOF
 }
 
@@ -170,14 +176,19 @@ install_gvisor() {
     (
       set -e
       ARCH="$(uname -m)"
-      URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-      curl -fsSL "${URL}/runsc" -o /tmp/runsc
-      curl -fsSL "${URL}/runsc.sha512" -o /tmp/runsc.sha512 || true
-      chmod +x /tmp/runsc
-      mv /tmp/runsc /usr/local/bin/runsc
+      REL="${EXISTAN_RUNSC_RELEASE:-latest}"
+      URL="https://storage.googleapis.com/gvisor/releases/release/${REL}/${ARCH}"
+      WORK="$(mktemp -d)"
+      trap 'rm -rf "$WORK"' EXIT
+      curl -fsSL "${URL}/runsc" -o "${WORK}/runsc"
+      curl -fsSL "${URL}/runsc.sha512" -o "${WORK}/runsc.sha512" \
+        || die "could not fetch runsc.sha512 - refusing unverified binary"
+      (cd "$WORK" && sha512sum -c runsc.sha512) \
+        || die "runsc checksum mismatch"
+      install -m 0755 "${WORK}/runsc" /usr/local/bin/runsc
     )
   fi
-  mkdir -p /etc/docker
+  install -d -m 0755 /etc/docker
   if [ -f /etc/docker/daemon.json ]; then
     if ! grep -q '"runsc"' /etc/docker/daemon.json; then
       log WARN "daemon.json exists; ensure runsc is registered under runtimes.runsc.path=/usr/local/bin/runsc"
@@ -223,10 +234,22 @@ install_litestream_rclone() {
       *) die "unsupported arch for litestream: ${arch}" ;;
     esac
     local url="https://github.com/benbjohnson/litestream/releases/download/${ver}/litestream-${ver}-linux-${arch}.tar.gz"
-    curl -fsSL "$url" -o /tmp/litestream.tgz
-    tar -xzf /tmp/litestream.tgz -C /tmp
-    install -m 0755 /tmp/litestream /usr/local/bin/litestream
-    rm -f /tmp/litestream.tgz /tmp/litestream
+    (
+      set -e
+      work="$(mktemp -d)"
+      trap 'rm -rf "$work"' EXIT
+      curl -fsSL "$url" -o "${work}/litestream.tgz"
+      want="${EXISTAN_LITESTREAM_SHA256:-}"
+      if [ -z "$want" ]; then
+        want="$(curl -fsSL "${url}.sha256" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      fi
+      [[ "$want" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || die "no SHA-256 for litestream (set EXISTAN_LITESTREAM_SHA256 from the release page)"
+      got="$(sha256sum "${work}/litestream.tgz" | awk '{print $1}')"
+      [ "${got,,}" = "${want,,}" ] || die "litestream checksum mismatch"
+      tar -xzf "${work}/litestream.tgz" -C "$work" litestream
+      install -m 0755 "${work}/litestream" /usr/local/bin/litestream
+    )
   fi
   log OK "litestream=$(command -v litestream) rclone=$(command -v rclone)"
 }
@@ -236,7 +259,10 @@ install_litestream_rclone() {
 # ---------------------------------------------------------------------------
 write_host_config() {
   log STEP "writing host config under /etc/existan-host"
-  run mkdir -p /etc/existan-host /srv/existan/orgs /etc/caddy/existan-orgs.d /var/lib/existan/caddy
+  run install -d -m 0700 /etc/existan-host
+  run install -d -m 0750 /srv/existan/orgs
+  run install -d -m 0755 /etc/caddy /etc/caddy/existan-orgs.d
+  run install -d -m 0700 /var/lib/existan/caddy /var/lib/existan/caddy-config /var/lib/litestream
   if [ "$DRY_RUN" -eq 1 ]; then
     log DEBUG "DRY-RUN: would write config.env / b2.env / provisioner.env"
     return 0
@@ -246,6 +272,7 @@ write_host_config() {
 BASE_DOMAIN=${BASE_DOMAIN}
 ACME_EMAIL=${ACME_EMAIL}
 EXISTAN_IMAGE=${EXISTAN_IMAGE}
+EXISTAN_IMAGE_DIGEST=${EXISTAN_IMAGE_DIGEST:-}
 EXISTAN_RUNTIME=${EXISTAN_RUNTIME}
 EXISTAN_CONTAINER_UID=10001
 EXISTAN_CONTAINER_GID=10001
@@ -256,7 +283,7 @@ EXISTAN_EDGE_NETWORK=existan-edge
 EXISTAN_LITESTREAM_CONFIG=/etc/existan-host/litestream.yml
 EXISTAN_HOST_CONFIG_DIR=/etc/existan-host
 EOF
-  chmod 644 /etc/existan-host/config.env
+  chmod 600 /etc/existan-host/config.env
 
   if [ ! -f /etc/existan-host/b2.env ]; then
     cat >/etc/existan-host/b2.env <<EOF
@@ -278,12 +305,21 @@ EOF
   chmod 600 /etc/existan-host/b2.env
 
   if [ ! -f /etc/existan-host/provisioner.env ]; then
+    local invite="${PROVISIONER_INVITE_CODE:-}" allow_open="${PROVISIONER_ALLOW_OPEN:-}"
+    if [ -z "$invite" ] && [ "$allow_open" != "1" ]; then
+      invite="$(existan_random_hex 16)"
+      log INFO "generated random signup invite code; read it from /etc/existan-host/provisioner.env (PROVISIONER_INVITE_CODE)"
+    fi
+    if [ "$allow_open" = "1" ]; then
+      log WARN "PROVISIONER_ALLOW_OPEN=1 - anyone who can reach signup can create orgs (rate-limited only)"
+    fi
     cat >/etc/existan-host/provisioner.env <<EOF
-# Self-serve provisioner (bound to 127.0.0.1:8890)
-PROVISIONER_BIND=127.0.0.1
-PROVISIONER_PORT=8890
+# Self-serve provisioner: Unix socket (proxied by the Caddy container)
+PROVISIONER_SOCKET=/run/existan-provisioner/provisioner.sock
 BASE_DOMAIN=${BASE_DOMAIN}
-PROVISIONER_INVITE_CODE=${PROVISIONER_INVITE_CODE:-}
+PROVISIONER_INVITE_CODE=${invite}
+# Set PROVISIONER_ALLOW_OPEN=1 ONLY for deliberately open signup (no invite/admin token).
+PROVISIONER_ALLOW_OPEN=${allow_open}
 PROVISIONER_ADMIN_TOKEN=${PROVISIONER_ADMIN_TOKEN:-}
 PROVISIONER_RATE_LIMIT=5
 PROVISIONER_RATE_WINDOW_SEC=60
@@ -306,7 +342,7 @@ install_cli_and_units() {
     log DEBUG "DRY-RUN: would install binaries to /usr/local/bin and units to /etc/systemd/system"
     return 0
   fi
-  mkdir -p /usr/local/lib/existan /usr/local/share/existan/provisioner
+  install -d -m 0755 /usr/local/lib/existan /usr/local/share/existan/provisioner
   install -m 0755 "${SCRIPT_DIR}/bin/existan-lib.sh" /usr/local/lib/existan/existan-lib.sh
   install -m 0755 "${SCRIPT_DIR}/bin/existan-org" /usr/local/bin/existan-org
   install -m 0755 "${SCRIPT_DIR}/bin/existan-backup-plugins" /usr/local/bin/existan-backup-plugins
@@ -315,8 +351,13 @@ install_cli_and_units() {
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-plugins-backup.service" /etc/systemd/system/existan-plugins-backup.service
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-plugins-backup.timer" /etc/systemd/system/existan-plugins-backup.timer
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-provisioner.service" /etc/systemd/system/existan-provisioner.service
+  install -m 0644 "${SCRIPT_DIR}/systemd/existan-firewall.service" /etc/systemd/system/existan-firewall.service
+  install -d -m 0755 /etc/tmpfiles.d
+  printf 'd /run/existan-provisioner 0755 root root -\n' >/etc/tmpfiles.d/existan-provisioner.conf
+  systemd-tmpfiles --create /etc/tmpfiles.d/existan-provisioner.conf || true
   systemctl daemon-reload
   systemctl enable litestream.service || true
+  systemctl enable existan-firewall.service || true
   systemctl enable --now existan-plugins-backup.timer || true
   if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
     systemctl enable --now existan-provisioner.service || true
@@ -333,23 +374,26 @@ write_caddyfile() {
     log DEBUG "DRY-RUN: would write Caddyfile"
     return 0
   fi
-  mkdir -p /etc/caddy/existan-orgs.d
-  cat >/etc/caddy/Caddyfile <<EOF
-{
-	email ${ACME_EMAIL}
-}
-
-# Self-serve signup (only when provisioner is enabled + proxied)
+  install -d -m 0755 /etc/caddy /etc/caddy/existan-orgs.d
+  {
+    printf '{\n\temail %s\n}\n\n' "${ACME_EMAIL}"
+    if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
+      cat <<SIGNUP
+# Self-serve signup via the provisioner Unix socket
 signup.${BASE_DOMAIN} {
 	encode gzip
-	reverse_proxy 127.0.0.1:8890
+	reverse_proxy unix//run/existan-provisioner/provisioner.sock
 }
 
-import /etc/caddy/existan-orgs.d/*.caddy
-EOF
+SIGNUP
+    fi
+    printf 'import /etc/caddy/existan-orgs.d/*.caddy\n'
+  } >/etc/caddy/Caddyfile
+  chmod 0644 /etc/caddy/Caddyfile
   # Ensure import glob never fails: drop a no-op if empty.
   if [ ! "$(ls -A /etc/caddy/existan-orgs.d 2>/dev/null)" ]; then
     printf '# placeholder\n' >/etc/caddy/existan-orgs.d/.keep.caddy
+    chmod 0644 /etc/caddy/existan-orgs.d/.keep.caddy
   fi
   log OK "Caddyfile ready"
 }
@@ -371,17 +415,48 @@ setup_caddy_container() {
     log INFO "existan-caddy already exists — restarting to pick up mounts"
     docker rm -f existan-caddy || true
   fi
+  local -a sock_mount=()
+  if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
+    install -d -m 0755 /run/existan-provisioner
+    sock_mount=(-v /run/existan-provisioner:/run/existan-provisioner:ro)
+  fi
   docker run -d \
     --name existan-caddy \
     --restart unless-stopped \
     --network existan-edge \
+    --cap-drop=ALL --cap-add=NET_BIND_SERVICE \
+    --security-opt no-new-privileges:true \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+    --memory=512m --memory-swap=512m --pids-limit=256 \
+    --log-opt max-size=10m --log-opt max-file=3 \
     -p 80:80 -p 443:443 -p 443:443/udp \
     -v /etc/caddy/Caddyfile:/etc/caddy/Caddyfile:ro \
     -v /etc/caddy/existan-orgs.d:/etc/caddy/existan-orgs.d:ro \
     -v /var/lib/existan/caddy:/data \
     -v /var/lib/existan/caddy-config:/config \
-    caddy:2-alpine
+    "${sock_mount[@]}" \
+    "${EXISTAN_CADDY_IMAGE:-caddy:2-alpine}"
   log OK "existan-caddy listening on :80/:443"
+}
+
+# Host firewall helper: DOCKER-USER / INPUT rules keep org bridges away from
+# host services, link-local metadata, RFC1918 and each other. Re-applied at
+# boot by existan-firewall.service and on every create/upgrade-all.
+install_host_firewall() {
+  log STEP "applying host firewall rules for org networks"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log DEBUG "DRY-RUN: would run existan-org firewall --all and enable existan-firewall.service"
+    return 0
+  fi
+  if ! command -v iptables >/dev/null 2>&1; then
+    log WARN "iptables not found - install iptables/nftables compat; egress-enabled orgs will be refused"
+    return 0
+  fi
+  /usr/local/bin/existan-org firewall --all || log WARN "firewall helper failed"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    log WARN "UFW is active: Docker bypasses UFW INPUT/FORWARD rules; the DOCKER-USER rules above are what protect the host"
+  fi
 }
 
 build_image() {
@@ -410,14 +485,13 @@ configure_rclone_remote() {
     log DEBUG "DRY-RUN: would configure rclone remote b2existan"
     return 0
   fi
-  mkdir -p /root/.config/rclone
+  install -d -m 0700 /root/.config/rclone
   if ! grep -q '^\[b2existan\]' /root/.config/rclone/rclone.conf 2>/dev/null; then
     cat >>/root/.config/rclone/rclone.conf <<EOF
 [b2existan]
 type = b2
 account = ${B2_KEY_ID}
 key = ${B2_APPLICATION_KEY}
-hard_delete = true
 EOF
     chmod 600 /root/.config/rclone/rclone.conf
     log OK "rclone remote b2existan configured"
@@ -437,6 +511,8 @@ main_install() {
   configure_rclone_remote
   build_image
   setup_caddy_container
+
+  install_host_firewall
 
   if [ "$DRY_RUN" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
     if [ -n "${B2_BUCKET:-}" ] && [ -n "${B2_KEY_ID:-}" ]; then

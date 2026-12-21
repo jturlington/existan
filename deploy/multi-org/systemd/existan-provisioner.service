@@ -1,5 +1,5 @@
 [Unit]
-Description=Existan self-serve org provisioner (127.0.0.1:8890)
+Description=Existan self-serve org provisioner (Unix socket)
 Documentation=file:///usr/local/share/existan/docs/multi-org-hosting.md
 After=network.target docker.service
 Wants=docker.service
@@ -17,7 +17,7 @@ User=root
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/srv/existan/orgs /etc/caddy/existan-orgs.d /etc/existan-host
+ReadWritePaths=/srv/existan/orgs /etc/caddy/existan-orgs.d /etc/existan-host /run/existan-provisioner
 PrivateTmp=true
 
 [Install]

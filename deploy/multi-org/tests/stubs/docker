@@ -12,6 +12,9 @@ cmd="${1:-}"
 shift || true
 
 case "$cmd" in
+  version)
+    echo "${STUB_DOCKER_VERSION:-27.3.1}"
+    ;;
   info)
     # Claim runsc is registered.
     echo '{"runsc":{},"runc":{}}'
@@ -51,26 +54,39 @@ case "$cmd" in
     case "$sub" in
       create)
         net=""
+        internal=false
         while [ $# -gt 0 ]; do
           case "$1" in
-            --driver|--label) shift ;;
-            --internal) ;;
+            --driver|--label|-o) shift ;;
+            --internal) internal=true ;;
             -*) ;;
             *) net="$1" ;;
           esac
           shift || true
         done
-        touch "$STATE/networks/$net"
+        printf 'internal=%s\nid=%s\n' "$internal" "stubid$(printf '%s' "$net" | cksum | cut -d' ' -f1)xxxxxxxx" >"$STATE/networks/$net"
         echo "$net"
         ;;
       inspect)
-        net="${1:-}"
-        if [ -f "$STATE/networks/$net" ]; then
-          echo "{}"
-          exit 0
-        fi
-        exit 1
+        fmt=""
+        net=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -f|--format) fmt="$2"; shift ;;
+            *) net="$1" ;;
+          esac
+          shift
+        done
+        [ -f "$STATE/networks/$net" ] || exit 1
+        case "$fmt" in
+          *.Internal*) sed -n 's/^internal=//p' "$STATE/networks/$net" ;;
+          *.Id*) sed -n 's/^id=//p' "$STATE/networks/$net" ;;
+          *Subnet*) echo "172.30.0.0/24" ;;
+          *) echo "{}" ;;
+        esac
+        exit 0
         ;;
+      ls) exit 0 ;;
       connect)
         # network connect NET CONTAINER
         exit 0

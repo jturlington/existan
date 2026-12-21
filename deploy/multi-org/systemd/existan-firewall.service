@@ -1,0 +1,13 @@
+[Unit]
+Description=Existan org network host firewall rules (DOCKER-USER / INPUT)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/existan-host/config.env
+ExecStart=/usr/local/bin/existan-org firewall --all
+
+[Install]
+WantedBy=multi-user.target

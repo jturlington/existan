@@ -9,14 +9,17 @@ Type=simple
 EnvironmentFile=-/etc/existan-host/config.env
 EnvironmentFile=-/etc/existan-host/b2.env
 ExecStart=/usr/local/bin/litestream replicate -config /etc/existan-host/litestream.yml
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
+# Litestream does not reload its config; existan-org restarts the unit instead.
+Restart=always
 RestartSec=5
-# Host-side only — never run inside tenant containers.
+StateDirectory=litestream
+# Host-side only - never run inside tenant containers.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/srv/existan/orgs /etc/existan-host /var/lib/litestream
+# Org data dirs live under /srv/existan/orgs/<slug>/data (systemd has no globs).
+# /etc/existan-host is intentionally read-only here.
+ReadWritePaths=/srv/existan/orgs
 PrivateTmp=true
 
 [Install]

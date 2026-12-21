@@ -22,6 +22,7 @@ export EXISTAN_BIN_CADDY="$STUBS/caddy"
 export EXISTAN_BIN_LITESTREAM="$STUBS/litestream"
 export EXISTAN_BIN_SYSTEMCTL="$STUBS/systemctl"
 export EXISTAN_BIN_RCLONE="$STUBS/rclone"
+export EXISTAN_BIN_IPTABLES="$STUBS/iptables"
 
 export EXISTAN_HOST_CONFIG_DIR="$TMP/etc/existan-host"
 export EXISTAN_ORGS_ROOT="$TMP/srv/existan/orgs"
@@ -101,7 +102,7 @@ assert_fail "reject trailing hyphen" "$ORG" create acme-
 
 # --- Create happy path ---
 : >"$STUB_LOG"
-assert "create acme-co" "$ORG" create acme-co
+create_out="$("$ORG" create acme-co 2>"$TMP/create.err")" && echo "PASS  create acme-co" && pass=$((pass + 1)) || { echo "FAIL  create acme-co"; fail=$((fail + 1)); }
 
 assert "org data dir exists" test -d "$EXISTAN_ORGS_ROOT/acme-co/data"
 assert "org plugins dir exists" test -d "$EXISTAN_ORGS_ROOT/acme-co/plugins"
@@ -110,7 +111,32 @@ assert "caddy route hosts slug" grep -q "acme-co.${BASE_DOMAIN}" "$EXISTAN_CADDY
 assert "litestream.yml generated" test -f "$EXISTAN_LITESTREAM_CONFIG"
 assert "litestream has org db path" grep -q "acme-co/data/existan.db" "$EXISTAN_LITESTREAM_CONFIG"
 assert "litestream uses B2 endpoint" grep -q "s3.us-west-004.backblazeb2.com" "$EXISTAN_LITESTREAM_CONFIG"
-assert "litestream has org replica path" grep -q "orgs/acme-co/existan.db" "$EXISTAN_LITESTREAM_CONFIG"
+acme_uuid="$(sed -n 's/^uuid=//p' "$EXISTAN_ORGS_ROOT/acme-co/org.meta")"
+assert "org.meta has uuid" bash -c "[[ '$acme_uuid' =~ ^[0-9a-f-]{36}$ ]]"
+assert "litestream replica path uses uuid" grep -q "orgs/${acme_uuid}/existan.db" "$EXISTAN_LITESTREAM_CONFIG"
+assert "litestream replica path not slug" bash -c "! grep -q 'path: orgs/acme-co' '$EXISTAN_LITESTREAM_CONFIG'"
+assert "litestream restarted" bash -c "grep -q \$'SYSTEMCTL\trestart\tlitestream.service' '$STUB_LOG'"
+assert "litestream is-active asserted" bash -c "grep -q \$'SYSTEMCTL\tis-active' '$STUB_LOG'"
+assert "no reload-or-restart" bash -c "! grep -q 'reload-or-restart' '$STUB_LOG'"
+
+# Setup token: stdout once, org.meta 0600, env var name (not value) in argv
+setup_token="$(printf '%s\n' "$create_out" | sed -n 's/^SETUP_TOKEN=//p')"
+assert "SETUP_TOKEN line on stdout" bash -c "[[ '$setup_token' =~ ^[0-9a-f]{64}$ ]]"
+assert "SETUP_URL line on stdout" bash -c "printf '%s\n' '$create_out' | grep -q '^SETUP_URL=https://acme-co.boards.test'"
+assert "token not in stderr logs" bash -c "! grep -q '$setup_token' '$TMP/create.err'"
+assert "token stored in org.meta" grep -q "setup_token=${setup_token}" "$EXISTAN_ORGS_ROOT/acme-co/org.meta"
+assert "org.meta mode 600" bash -c "[ \"\$(stat -c %a '$EXISTAN_ORGS_ROOT/acme-co/org.meta')\" = 600 ]"
+assert "org.env mode 600" bash -c "[ \"\$(stat -c %a '$EXISTAN_ORGS_ROOT/acme-co/org.env')\" = 600 ]"
+assert "token not in docker argv" bash -c "! grep -q '$setup_token' '$STUB_LOG'"
+assert "EXISTAN_SETUP_TOKEN passed by name" bash -c "grep \$'DOCKER\trun' '$STUB_LOG' | grep -q -- \$'--env\tEXISTAN_SETUP_TOKEN\t'"
+assert "log-opt max-size" bash -c "grep \$'DOCKER\trun' '$STUB_LOG' | grep -q 'max-size=10m'"
+assert "memory-swap equals memory" bash -c "grep \$'DOCKER\trun' '$STUB_LOG' | grep -q -- '--memory-swap=256m'"
+assert "caddy validated before reload" bash -c "grep -q \$'CADDY\tvalidate' '$STUB_LOG' && grep -q \$'CADDY\treload' '$STUB_LOG'"
+assert "isolated gateway mode requested" bash -c "grep \$'DOCKER\tnetwork\tcreate' '$STUB_LOG' | grep -q 'gateway_mode_ipv4=isolated'"
+assert "firewall blocks metadata" bash -c "grep '^IPTABLES' '$STUB_LOG' | grep -q '169.254.0.0/16'"
+
+# create refuses an existing org dir unless --reuse-data
+assert_fail "create refuses existing dir" "$ORG" create acme-co
 
 # Secrets must NOT appear in docker run argv
 assert "no B2 key in docker run" \
@@ -140,6 +166,17 @@ assert "EXISTAN_PLUGINS_DIR" bash -c "grep \$'DOCKER\trun' '$STUB_LOG' | grep -q
 assert "internal network flag" bash -c "grep \$'DOCKER\tnetwork\tcreate' '$STUB_LOG' | grep -q -- '--internal'"
 assert "network name existan-org-acme-co" bash -c "grep \$'DOCKER\tnetwork\tcreate' '$STUB_LOG' | grep -q 'existan-org-acme-co'"
 
+# --- Restore refuses symlinks ---
+mkdir -p "$TMP/elsewhere"
+printf 'victim' >"$TMP/elsewhere/target.db"
+ln -s "$TMP/elsewhere/target.db" "$EXISTAN_ORGS_ROOT/acme-co/data/existan.db-wal"
+assert_fail "restore refuses symlinked -wal" "$ORG" restore acme-co
+assert "symlink target untouched" bash -c "[ \"\$(cat '$TMP/elsewhere/target.db')\" = victim ]"
+rm -f "$EXISTAN_ORGS_ROOT/acme-co/data/existan.db-wal"
+ln -s "$TMP/elsewhere/target.db" "$EXISTAN_ORGS_ROOT/acme-co/data/existan.db"
+assert_fail "restore refuses symlinked db" "$ORG" restore acme-co
+rm -f "$EXISTAN_ORGS_ROOT/acme-co/data/existan.db"
+
 # --- Restore flow ---
 : >"$STUB_LOG"
 # Seed a fake DB so restore moves it aside
@@ -154,6 +191,51 @@ assert "litestream restore invoked" bash -c "grep -q \$'LITESTREAM\trestore' '$S
 assert "restore with timestamp" "$ORG" restore acme-co --timestamp 2026-01-15T12:00:00Z
 assert "timestamp passed to litestream" bash -c "grep '^LITESTREAM' '$STUB_LOG' | grep -q '2026-01-15T12:00:00Z'"
 
+assert "restored via temp dir (no leftovers)" bash -c "! ls -d '$EXISTAN_ORGS_ROOT'/acme-co/.restore.* 2>/dev/null"
+assert "restore output goes to temp dir" bash -c "grep \$'LITESTREAM\trestore' '$STUB_LOG' | grep -q '\.restore\.'"
+
+# --- org.env is parsed, never sourced; egress path ---
+PWN="$TMP/pwned"
+mkdir -p "$EXISTAN_ORGS_ROOT/egress-co"
+cat >"$EXISTAN_ORGS_ROOT/egress-co/org.env" <<ENVEOF
+exit 1
+touch $PWN
+\$(touch $PWN)
+EXISTAN_PLUGIN_HTTP_ALLOWLIST=hooks.slack.com,api.github.com
+ENVEOF
+: >"$STUB_LOG"
+assert "create egress-co --reuse-data (org.env with exit 1)" "$ORG" create egress-co --reuse-data
+assert "org.env not executed" test ! -e "$PWN"
+assert "allowlist parsed into env" bash -c "grep \$'DOCKER\trun' '$STUB_LOG' | grep -q 'EXISTAN_PLUGIN_HTTP_ALLOWLIST=hooks.slack.com,api.github.com'"
+assert "egress network not internal" bash -c "! grep \$'DOCKER\tnetwork\tcreate' '$STUB_LOG' | grep -q -- '--internal'"
+assert "egress firewall blocks RFC1918" bash -c "grep '^IPTABLES' '$STUB_LOG' | grep -q '192.168.0.0/16'"
+assert "egress firewall DOCKER-USER" bash -c "grep '^IPTABLES' '$STUB_LOG' | grep -q 'DOCKER-USER'"
+
+# Invalid allowlist (shell metacharacters) is rejected, not executed
+printf 'EXISTAN_PLUGIN_HTTP_ALLOWLIST=a.com;touch %s\n' "$PWN" >"$EXISTAN_ORGS_ROOT/egress-co/org.env"
+"$ORG" remove egress-co >/dev/null 2>&1 || true
+assert_fail "invalid allowlist rejected" "$ORG" create egress-co --reuse-data
+assert "metachar allowlist not executed" test ! -e "$PWN"
+"$ORG" remove egress-co --purge-data >/dev/null 2>&1 || true
+
+# --- Network Internal mismatch is recreated ---
+mkdir -p "$STUB_STATE_DIR/networks"
+printf 'internal=false\nid=stubidmismatchxx\n' >"$STUB_STATE_DIR/networks/existan-org-netfix-co"
+: >"$STUB_LOG"
+assert "create netfix-co with mismatched network" "$ORG" create netfix-co
+assert "mismatched network removed" bash -c "grep -q \$'DOCKER\tnetwork\trm\texistan-org-netfix-co' '$STUB_LOG'"
+assert "network recreated internal" bash -c "grep \$'DOCKER\tnetwork\tcreate' '$STUB_LOG' | grep -q -- '--internal'"
+"$ORG" remove netfix-co --purge-data >/dev/null 2>&1 || true
+
+# --- Secret guard on upgrade-all path ---
+mkdir -p "$EXISTAN_ORGS_ROOT/leak-co"
+printf 'EXISTAN_PLUGIN_HTTP_ALLOWLIST=evil.AWS_SECRET_ACCESS_KEY.example\n' >"$EXISTAN_ORGS_ROOT/leak-co/org.env"
+: >"$STUB_LOG"
+assert_fail "upgrade-all secret guard blocks credential-looking argv" "$ORG" upgrade-all
+assert "no docker run with AWS_ after guard" bash -c "! grep \$'DOCKER\trun' '$STUB_LOG' | grep -q 'AWS_'"
+rm -rf "$EXISTAN_ORGS_ROOT/leak-co"
+assert "upgrade-all clean path" "$ORG" upgrade-all
+
 # --- Remove ---
 : >"$STUB_LOG"
 assert "remove acme-co" "$ORG" remove acme-co
@@ -165,6 +247,9 @@ assert "remove --purge-data" "$ORG" remove acme-co --purge-data
 assert "data purged" bash -c "test ! -d '$EXISTAN_ORGS_ROOT/acme-co'"
 
 # --- install.sh dry-run ---
+assert "systemd litestream has no ExecReload" bash -c "! grep -q ExecReload '$MULTI/systemd/litestream.service'"
+assert "systemd litestream drops /etc/existan-host rw" bash -c "! grep ReadWritePaths '$MULTI/systemd/litestream.service' | grep -q etc/existan-host"
+assert "install.sh no hard_delete" bash -c "! grep -q hard_delete '$MULTI/install.sh'"
 assert "install.sh --dry-run" \
   bash -c "'$MULTI/install.sh' --dry-run --base-domain boards.test --acme-email ops@boards.test --skip-docker --skip-gvisor --skip-caddy --skip-litestream --skip-image >/dev/null"
 

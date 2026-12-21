@@ -90,24 +90,43 @@ die() {
 }
 
 # ---------------------------------------------------------------------------
-# Config
+# Safe env-file parsing. Host env files are NEVER sourced: only
+# KEY=VALUE lines are read as literal data.
 # ---------------------------------------------------------------------------
+existan_env_get() {
+  local file="$1" key="$2" line v="" q
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#export }"
+    case "$line" in
+      "${key}="*) v="${line#"${key}="}" ;;
+    esac
+  done <"$file"
+  if [ "${#v}" -ge 2 ]; then
+    q="${v:0:1}"
+    if { [ "$q" = '"' ] || [ "$q" = "'" ]; } && [ "${v: -1}" = "$q" ]; then
+      v="${v:1:${#v}-2}"
+    fi
+  fi
+  printf '%s' "$v"
+}
+
 existan_load_host_config() {
-  local cfg="${EXISTAN_HOST_CONFIG_DIR}/config.env"
+  local cfg="${EXISTAN_HOST_CONFIG_DIR}/config.env" key val
   if [ -f "$cfg" ]; then
-    # shellcheck disable=SC1090
-    set -a
-    # shellcheck disable=SC1090
-    . "$cfg"
-    set +a
+    for key in BASE_DOMAIN ACME_EMAIL EXISTAN_IMAGE EXISTAN_IMAGE_DIGEST \
+      EXISTAN_RUNTIME EXISTAN_CONTAINER_UID EXISTAN_CONTAINER_GID \
+      EXISTAN_ORGS_ROOT EXISTAN_CADDY_ORGS_DIR EXISTAN_CADDY_CONTAINER \
+      EXISTAN_EDGE_NETWORK EXISTAN_LITESTREAM_CONFIG EXISTAN_HOST_CONFIG_DIR \
+      EXISTAN_ORG_MEMORY EXISTAN_CADDYFILE; do
+      val="$(existan_env_get "$cfg" "$key")"
+      if [ -n "$val" ]; then
+        printf -v "$key" '%s' "$val"
+      fi
+    done
   fi
-  if [ -f "$EXISTAN_B2_ENV" ]; then
-    # shellcheck disable=SC1090
-    set -a
-    # shellcheck disable=SC1090
-    . "$EXISTAN_B2_ENV"
-    set +a
-  fi
+  existan_load_b2_meta
   EXISTAN_CONTAINER_UID="${EXISTAN_CONTAINER_UID:-10001}"
   EXISTAN_CONTAINER_GID="${EXISTAN_CONTAINER_GID:-10001}"
   EXISTAN_IMAGE="${EXISTAN_IMAGE:-existan:latest}"
@@ -117,6 +136,51 @@ existan_load_host_config() {
   EXISTAN_CADDY_CONTAINER="${EXISTAN_CADDY_CONTAINER:-existan-caddy}"
   EXISTAN_EDGE_NETWORK="${EXISTAN_EDGE_NETWORK:-existan-edge}"
   BASE_DOMAIN="${BASE_DOMAIN:-}"
+}
+
+# Non-secret B2 settings only (assigned, not exported).
+existan_load_b2_meta() {
+  local key val
+  for key in B2_BUCKET B2_REGION B2_ENDPOINT; do
+    val="$(existan_env_get "$EXISTAN_B2_ENV" "$key")"
+    if [ -n "$val" ]; then
+      printf -v "$key" '%s' "$val"
+    fi
+  done
+}
+
+# Run a command with B2/S3 credentials exported ONLY into that child.
+existan_with_b2_env() {
+  (
+    local key val
+    for key in B2_KEY_ID B2_APPLICATION_KEY \
+      LITESTREAM_ACCESS_KEY_ID LITESTREAM_SECRET_ACCESS_KEY \
+      AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+      val="$(existan_env_get "$EXISTAN_B2_ENV" "$key")"
+      if [ -n "$val" ]; then
+        export "$key=$val"
+      fi
+    done
+    "$@"
+  )
+}
+
+# Refuse any argv that could carry backup credentials (docker run etc.).
+existan_assert_no_secrets_in_argv() {
+  local a secret
+  secret="$(existan_env_get "$EXISTAN_B2_ENV" B2_APPLICATION_KEY)"
+  for a in "$@"; do
+    case "$a" in
+      *LITESTREAM_SECRET_ACCESS_KEY*|*B2_*|*AWS_*)
+        die "refusing to pass backup credentials into a container command line"
+        ;;
+    esac
+    if [ -n "$secret" ] && [ "${#secret}" -ge 8 ]; then
+      case "$a" in
+        *"$secret"*) die "refusing to pass backup credentials into a container command line" ;;
+      esac
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -157,6 +221,7 @@ existan_org_dir() { printf '%s/%s' "$EXISTAN_ORGS_ROOT" "$1"; }
 existan_org_data() { printf '%s/%s/data' "$EXISTAN_ORGS_ROOT" "$1"; }
 existan_org_plugins() { printf '%s/%s/plugins' "$EXISTAN_ORGS_ROOT" "$1"; }
 existan_org_env() { printf '%s/%s/org.env' "$EXISTAN_ORGS_ROOT" "$1"; }
+existan_org_meta() { printf '%s/%s/org.meta' "$EXISTAN_ORGS_ROOT" "$1"; }
 existan_container_name() { printf 'existan-%s' "$1"; }
 existan_network_name() { printf 'existan-org-%s' "$1"; }
 existan_caddy_file() { printf '%s/%s.caddy' "$EXISTAN_CADDY_ORGS_DIR" "$1"; }
@@ -167,6 +232,108 @@ existan_org_url() {
   else
     printf 'https://%s.%s' "$slug" "$BASE_DOMAIN"
   fi
+}
+
+# Image reference, pinned by digest when EXISTAN_IMAGE_DIGEST is set.
+existan_image_ref() {
+  local digest="${EXISTAN_IMAGE_DIGEST:-}" base last
+  if [ -z "$digest" ]; then
+    printf '%s' "$EXISTAN_IMAGE"
+    return 0
+  fi
+  if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    die "EXISTAN_IMAGE_DIGEST must look like sha256:<64 hex chars>"
+  fi
+  base="${EXISTAN_IMAGE%%@*}"
+  last="${base##*/}"
+  if [[ "$last" == *:* ]]; then
+    base="${base%:*}"
+  fi
+  printf '%s@%s' "$base" "$digest"
+}
+
+# ---------------------------------------------------------------------------
+# Randomness / org metadata (uuid + setup token, root-owned 0600)
+# ---------------------------------------------------------------------------
+existan_random_hex() {
+  local bytes="${1:-32}"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$bytes"
+  else
+    head -c "$bytes" /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+existan_new_uuid() {
+  local u
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    u="$(cat /proc/sys/kernel/random/uuid)"
+  elif command -v uuidgen >/dev/null 2>&1; then
+    u="$(uuidgen)"
+  else
+    u="$(existan_random_hex 16)"
+    u="${u:0:8}-${u:8:4}-${u:12:4}-${u:16:4}-${u:20:12}"
+  fi
+  printf '%s' "${u,,}"
+}
+
+existan_uuid_ok() {
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+existan_meta_write() {
+  local slug="$1" uuid="$2" token="$3" meta dir tmp
+  meta="$(existan_org_meta "$slug")"
+  dir="$(dirname "$meta")"
+  [ ! -L "$meta" ] || die "refusing symlinked ${meta}"
+  tmp="$(mktemp "${dir}/.org.meta.XXXXXX")"
+  chmod 0600 "$tmp"
+  printf 'uuid=%s\nsetup_token=%s\n' "$uuid" "$token" >"$tmp"
+  mv -f "$tmp" "$meta"
+}
+
+# Mint uuid / setup token when missing (legacy orgs).
+existan_meta_ensure() {
+  local slug="$1" meta uuid token changed=0
+  meta="$(existan_org_meta "$slug")"
+  uuid="$(existan_env_get "$meta" uuid)"
+  token="$(existan_env_get "$meta" setup_token)"
+  if [ -n "$uuid" ] && ! existan_uuid_ok "$uuid"; then
+    die "invalid uuid in ${meta}"
+  fi
+  if [ -z "$uuid" ]; then
+    uuid="$(existan_new_uuid)"
+    changed=1
+    log WARN "org ${slug} had no uuid; minted ${uuid} (B2 prefix orgs/<uuid>/ — earlier slug-prefixed replicas are not migrated)"
+  fi
+  if [ -z "$token" ]; then
+    token="$(existan_random_hex 32)"
+    changed=1
+  fi
+  if [ "$changed" -eq 1 ]; then
+    existan_meta_write "$slug" "$uuid" "$token"
+  fi
+}
+
+existan_org_uuid() {
+  local slug="$1" uuid
+  uuid="$(existan_env_get "$(existan_org_meta "$slug")" uuid)"
+  if [ -z "$uuid" ]; then
+    existan_meta_ensure "$slug"
+    uuid="$(existan_env_get "$(existan_org_meta "$slug")" uuid)"
+  fi
+  existan_uuid_ok "$uuid" || die "invalid uuid for org ${slug}"
+  printf '%s' "$uuid"
+}
+
+existan_chown_container() {
+  if chown -h "${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID}" "$@" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    die "could not chown $* to ${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID}"
+  fi
+  log WARN "could not chown $* (need root on a real host)"
 }
 
 # ---------------------------------------------------------------------------
@@ -184,7 +351,6 @@ existan_cmd_caddy() {
   if [ -n "${EXISTAN_BIN_CADDY:-}" ]; then
     "$EXISTAN_BIN_CADDY" "$@"
   else
-    # Prefer docker exec into the caddy container; fall back to host caddy.
     if existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1; then
       existan_cmd_docker exec "$EXISTAN_CADDY_CONTAINER" caddy "$@"
     else
@@ -193,11 +359,17 @@ existan_cmd_caddy() {
   fi
 }
 
+existan_caddy_available() {
+  [ -n "${EXISTAN_BIN_CADDY:-}" ] && return 0
+  existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1 && return 0
+  command -v caddy >/dev/null 2>&1
+}
+
 existan_cmd_litestream() {
   if [ -n "${EXISTAN_BIN_LITESTREAM:-}" ]; then
-    "$EXISTAN_BIN_LITESTREAM" "$@"
+    existan_with_b2_env "$EXISTAN_BIN_LITESTREAM" "$@"
   else
-    litestream "$@"
+    existan_with_b2_env litestream "$@"
   fi
 }
 
@@ -211,9 +383,17 @@ existan_cmd_systemctl() {
 
 existan_cmd_rclone() {
   if [ -n "${EXISTAN_BIN_RCLONE:-}" ]; then
-    "$EXISTAN_BIN_RCLONE" "$@"
+    existan_with_b2_env "$EXISTAN_BIN_RCLONE" "$@"
   else
-    rclone "$@"
+    existan_with_b2_env rclone "$@"
+  fi
+}
+
+existan_cmd_iptables() {
+  if [ -n "${EXISTAN_BIN_IPTABLES:-}" ]; then
+    "$EXISTAN_BIN_IPTABLES" "$@"
+  else
+    iptables "$@"
   fi
 }
 
@@ -235,13 +415,14 @@ existan_verify_runtime() {
 }
 
 # ---------------------------------------------------------------------------
-# Litestream config generator (atomic)
+# Litestream config generator (atomic). B2 prefix uses the org UUID.
 # ---------------------------------------------------------------------------
 existan_generate_litestream_yml() {
   local out="${1:-$EXISTAN_LITESTREAM_CONFIG}"
-  local tmp dir slug db_path endpoint bucket
+  local tmp dir slug db_path endpoint bucket uuid slug_dir
   dir="$(dirname "$out")"
   mkdir -p "$dir"
+  existan_load_b2_meta
 
   bucket="${B2_BUCKET:-}"
   endpoint="${B2_ENDPOINT:-}"
@@ -257,27 +438,27 @@ existan_generate_litestream_yml() {
     if [ -d "$EXISTAN_ORGS_ROOT" ]; then
       for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
         [ -d "$slug_dir" ] || continue
+        [ ! -L "$slug_dir" ] || continue
         slug="$(basename "$slug_dir")"
         existan_slug_ok "$slug" || continue
         db_path="${slug_dir}/data/existan.db"
         if [ -z "$bucket" ] || [ -z "$endpoint" ]; then
-          # Still emit a stub path so the file is valid; install warns if B2 unset.
           printf '  - path: %s\n' "$db_path"
           printf '    replicas: []\n'
           continue
         fi
+        uuid="$(existan_org_uuid "$slug")"
         printf '  - path: %s\n' "$db_path"
         printf '    replicas:\n'
         printf '      - type: s3\n'
         printf '        bucket: %s\n' "$bucket"
-        printf '        path: orgs/%s/existan.db\n' "$slug"
+        printf '        path: orgs/%s/existan.db\n' "$uuid"
         printf '        endpoint: %s\n' "$endpoint"
         printf '        force-path-style: true\n'
       done
     fi
   } >"$tmp"
 
-  # If no orgs, still write a valid empty dbs list.
   if ! grep -q '^  - path:' "$tmp"; then
     cat >"$tmp" <<'EOF'
 # Generated by existan-org — do not edit by hand.
@@ -285,35 +466,71 @@ dbs: []
 EOF
   fi
 
+  chmod 640 "$tmp"
   mv -f "$tmp" "$out"
-  chmod 640 "$out" 2>/dev/null || true
   log OK "wrote ${out}"
 }
 
+# Restart (not reload: Litestream has no SIGHUP config reload) and assert active.
 existan_reload_litestream() {
-  if existan_cmd_systemctl is-active --quiet litestream.service 2>/dev/null; then
-    log STEP "reloading litestream.service"
-    existan_cmd_systemctl reload-or-restart litestream.service || \
-      existan_cmd_systemctl restart litestream.service || \
-      log WARN "could not reload litestream.service"
-  else
-    log INFO "litestream.service not active; config updated for next start"
+  local i
+  if [ -z "${B2_BUCKET:-}" ]; then
+    log WARN "B2 not configured; litestream.service not restarted (config updated for next start)"
+    return 0
   fi
+  log STEP "restarting litestream.service"
+  if ! existan_cmd_systemctl restart litestream.service; then
+    existan_litestream_fail "could not restart litestream.service"
+    return 0
+  fi
+  for i in 1 2 3 4 5; do
+    if existan_cmd_systemctl is-active --quiet litestream.service; then
+      log OK "litestream.service active"
+      return 0
+    fi
+    sleep 1
+  done
+  existan_litestream_fail "litestream.service is not active after restart"
+}
+
+existan_litestream_fail() {
+  if [ "${EXISTAN_LITESTREAM_OPTIONAL:-0}" = "1" ]; then
+    log WARN "$1 (backups NOT running)"
+    return 0
+  fi
+  die "$1 — replication is not running; check: journalctl -u litestream"
 }
 
 # ---------------------------------------------------------------------------
-# Caddy
+# Caddy (flock + atomic write + validate before reload; failures are fatal)
 # ---------------------------------------------------------------------------
+existan_caddy_lock() {
+  command -v flock >/dev/null 2>&1 || die "flock is required (util-linux)"
+  mkdir -p "$EXISTAN_CADDY_ORGS_DIR"
+  exec {EXISTAN_CADDY_LOCK_FD}>"${EXISTAN_CADDY_ORGS_DIR}/.existan-caddy.lock"
+  flock -x "$EXISTAN_CADDY_LOCK_FD"
+}
+
+existan_caddy_unlock() {
+  exec {EXISTAN_CADDY_LOCK_FD}>&-
+}
+
+existan_caddy_validate() {
+  existan_caddy_available || die "Caddy not found; cannot validate configuration"
+  existan_cmd_caddy validate --config "${EXISTAN_CADDYFILE:-/etc/caddy/Caddyfile}" >/dev/null
+}
+
 existan_write_caddy_route() {
   local slug="$1"
-  local caddy_file container
+  local caddy_file container tmp bak=""
   caddy_file="$(existan_caddy_file "$slug")"
   container="$(existan_container_name "$slug")"
-  mkdir -p "$EXISTAN_CADDY_ORGS_DIR"
   if [ -z "${BASE_DOMAIN:-}" ]; then
     die "BASE_DOMAIN is not set in ${EXISTAN_HOST_CONFIG_DIR}/config.env"
   fi
-  cat >"$caddy_file" <<EOF
+  existan_caddy_lock
+  tmp="$(mktemp "${EXISTAN_CADDY_ORGS_DIR}/.${slug}.XXXXXX")"
+  cat >"$tmp" <<EOF
 # Org: ${slug}
 ${slug}.${BASE_DOMAIN} {
 	encode gzip
@@ -323,6 +540,19 @@ ${slug}.${BASE_DOMAIN} {
 	}
 }
 EOF
+  chmod 0644 "$tmp"
+  if [ -f "$caddy_file" ]; then
+    bak="$(mktemp "${EXISTAN_CADDY_ORGS_DIR}/.${slug}.bak.XXXXXX")"
+    cp -p "$caddy_file" "$bak"
+  fi
+  mv -f "$tmp" "$caddy_file"
+  if ! existan_caddy_validate; then
+    if [ -n "$bak" ]; then mv -f "$bak" "$caddy_file"; else rm -f "$caddy_file"; fi
+    existan_caddy_unlock
+    die "Caddy config invalid after writing ${caddy_file}; rolled back"
+  fi
+  [ -z "$bak" ] || rm -f "$bak"
+  existan_caddy_unlock
   log OK "wrote Caddy route ${caddy_file}"
 }
 
@@ -330,75 +560,117 @@ existan_remove_caddy_route() {
   local slug="$1"
   local caddy_file
   caddy_file="$(existan_caddy_file "$slug")"
+  existan_caddy_lock
   if [ -f "$caddy_file" ]; then
     rm -f "$caddy_file"
     log OK "removed Caddy route ${caddy_file}"
   fi
+  existan_caddy_unlock
 }
 
 existan_reload_caddy() {
-  log STEP "reloading Caddy"
-  if existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1; then
-    if existan_cmd_docker exec "$EXISTAN_CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
-      log OK "Caddy reloaded (docker)"
-      return 0
-    fi
-    # Fallback: SIGUSR1
-    existan_cmd_docker kill -s USR1 "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1 || true
-    log OK "Caddy signaled USR1"
-    return 0
+  log STEP "validating and reloading Caddy"
+  existan_caddy_available || die "Caddy not found; route files updated but cannot be reloaded"
+  existan_caddy_lock
+  if ! existan_caddy_validate; then
+    existan_caddy_unlock
+    die "Caddy validate failed; not reloading"
   fi
-  if command -v caddy >/dev/null 2>&1; then
-    existan_cmd_caddy reload --config /etc/caddy/Caddyfile || \
-      existan_cmd_systemctl reload caddy || \
-      die "failed to reload Caddy"
-    log OK "Caddy reloaded (host)"
-    return 0
+  if ! existan_cmd_caddy reload --config "${EXISTAN_CADDYFILE:-/etc/caddy/Caddyfile}" >/dev/null; then
+    existan_caddy_unlock
+    die "failed to reload Caddy"
   fi
-  log WARN "Caddy not found; route files updated but not reloaded"
+  existan_caddy_unlock
+  log OK "Caddy reloaded"
+}
+
+# ---------------------------------------------------------------------------
+# Org allowlist (parsed, never sourced)
+# ---------------------------------------------------------------------------
+existan_org_allowlist() {
+  local slug="$1" envf allow
+  envf="$(existan_org_env "$slug")"
+  [ -f "$envf" ] || return 0
+  [ ! -L "$envf" ] || die "refusing symlinked ${envf}"
+  allow="$(existan_env_get "$envf" EXISTAN_PLUGIN_HTTP_ALLOWLIST)"
+  [ -n "$allow" ] || return 0
+  if ! [[ "$allow" =~ ^[A-Za-z0-9.*_-]+(,[A-Za-z0-9.*_-]+)*$ ]]; then
+    die "invalid EXISTAN_PLUGIN_HTTP_ALLOWLIST in ${envf} (comma-separated host names only)"
+  fi
+  printf '%s' "$allow"
+}
+
+existan_org_wants_egress() {
+  local allow
+  allow="$(existan_org_allowlist "$1")"
+  [ -n "$allow" ]
 }
 
 # ---------------------------------------------------------------------------
 # Org network
 # ---------------------------------------------------------------------------
-existan_org_wants_egress() {
-  local slug="$1"
-  local envf allow
-  envf="$(existan_org_env "$slug")"
-  allow="${EXISTAN_PLUGIN_HTTP_ALLOWLIST:-}"
-  if [ -f "$envf" ]; then
-    # shellcheck disable=SC1090
-    allow="$(
-      set -a
-      # shellcheck disable=SC1090
-      . "$envf"
-      set +a
-      printf '%s' "${EXISTAN_PLUGIN_HTTP_ALLOWLIST:-}"
-    )"
+existan_docker_supports_isolated() {
+  local v major
+  v="$(existan_cmd_docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+  major="${v%%.*}"
+  if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 27 ]; then
+    return 0
   fi
-  [ -n "$allow" ]
+  existan_cmd_docker network create --help 2>/dev/null | grep -q 'gateway_mode_ipv4'
+}
+
+existan_network_is_internal() {
+  existan_cmd_docker network inspect -f '{{.Internal}}' "$1" 2>/dev/null | tr -d '[:space:]'
+}
+
+existan_create_org_network() {
+  local slug="$1" net="$2" want_internal="$3"
+  local -a base=(network create --driver bridge --label "existan.org=${slug}")
+  if [ "$want_internal" = "true" ]; then
+    base+=(--internal)
+    if existan_docker_supports_isolated; then
+      if existan_cmd_docker "${base[@]}" -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$net"; then
+        return 0
+      fi
+      log WARN "gateway_mode_ipv4=isolated rejected; retrying plain --internal"
+    fi
+  fi
+  existan_cmd_docker "${base[@]}" "$net"
 }
 
 existan_ensure_org_network() {
   local slug="$1"
-  local net
+  local net want_internal cur
   net="$(existan_network_name "$slug")"
-  if existan_cmd_docker network inspect "$net" >/dev/null 2>&1; then
-    log INFO "network ${net} already exists"
+  if existan_org_wants_egress "$slug"; then
+    want_internal="false"
+    log WARN "plugin egress requested — network ${net} is NOT internal; host firewall rules will restrict it"
   else
-    local args=(network create --driver bridge --label "existan.org=${slug}")
-    if existan_org_wants_egress "$slug"; then
-      log WARN "EXISTAN_PLUGIN_HTTP_ALLOWLIST set — network ${net} allows egress"
-      args+=("$net")
+    want_internal="true"
+  fi
+
+  if existan_cmd_docker network inspect "$net" >/dev/null 2>&1; then
+    cur="$(existan_network_is_internal "$net")"
+    if [ "$cur" != "$want_internal" ]; then
+      log WARN "network ${net} Internal=${cur:-unknown} but want ${want_internal}; recreating"
+      if existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1; then
+        existan_cmd_docker network disconnect "$net" "$EXISTAN_CADDY_CONTAINER" 2>/dev/null || true
+      fi
+      existan_firewall_remove_net "$net"
+      existan_cmd_docker network rm "$net" || die "could not remove mismatched network ${net} (stop the org container first)"
+      existan_create_org_network "$slug" "$net" "$want_internal"
+      log OK "network ${net} recreated"
     else
-      log STEP "creating internal network ${net}"
-      args+=(--internal "$net")
+      log INFO "network ${net} already exists (internal=${cur})"
     fi
-    existan_cmd_docker "${args[@]}"
+  else
+    log STEP "creating network ${net} (internal=${want_internal})"
+    existan_create_org_network "$slug" "$net" "$want_internal"
     log OK "network ${net} ready"
   fi
 
-  # Attach Caddy so it can reach the org container.
+  existan_firewall_apply_net "$net" "$want_internal"
+
   if existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1; then
     if ! existan_cmd_docker network inspect "$net" --format '{{range $k,$v := .Containers}}{{$v.Name}} {{end}}' 2>/dev/null | grep -qw "$EXISTAN_CADDY_CONTAINER"; then
       log STEP "connecting ${EXISTAN_CADDY_CONTAINER} to ${net}"
@@ -411,16 +683,109 @@ existan_ensure_org_network() {
 }
 
 # ---------------------------------------------------------------------------
+# Host firewall: stop org bridges reaching metadata, RFC1918, the host itself
+# and other org bridges. --internal already blocks egress; these rules are
+# required for non-internal (egress) networks and are defense in depth.
+# ---------------------------------------------------------------------------
+EXISTAN_FW_BLOCK_CIDRS=(169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10)
+
+existan_net_bridge_iface() {
+  local net="$1" name id
+  name="$(existan_cmd_docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$net" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -n "$name" ] && [ "$name" != "<no" ]; then
+    printf '%s' "$name"
+    return 0
+  fi
+  id="$(existan_cmd_docker network inspect -f '{{.Id}}' "$net" 2>/dev/null | tr -d '[:space:]' || true)"
+  [ -n "$id" ] || return 1
+  printf 'br-%s' "${id:0:12}"
+}
+
+existan_all_bridge_cidrs() {
+  local n s
+  for n in $(existan_cmd_docker network ls --filter label=existan.org --format '{{.Name}}' 2>/dev/null || true) \
+    "$EXISTAN_EDGE_NETWORK" bridge; do
+    for s in $(existan_cmd_docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$n" 2>/dev/null || true); do
+      [[ "$s" =~ ^[0-9.]+/[0-9]+$ ]] && printf '%s\n' "$s"
+    done
+  done | sort -u
+}
+
+existan_ipt_rule() {
+  # existan_ipt_rule <I|D> <chain> <rule...>
+  local op="$1" chain="$2"
+  shift 2
+  if [ "$op" = "I" ]; then
+    existan_cmd_iptables -C "$chain" "$@" 2>/dev/null || existan_cmd_iptables -I "$chain" "$@"
+  else
+    existan_cmd_iptables -C "$chain" "$@" 2>/dev/null && existan_cmd_iptables -D "$chain" "$@" || true
+  fi
+}
+
+# Rules are inserted at the top; later inserts win, so the ACCEPTs go last.
+existan_firewall_rules() {
+  local op="$1" br="$2" cidr
+  existan_ipt_rule "$op" INPUT -i "$br" -j DROP
+  existan_ipt_rule "$op" INPUT -i "$br" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  for cidr in "${EXISTAN_FW_BLOCK_CIDRS[@]}" $(existan_all_bridge_cidrs); do
+    existan_ipt_rule "$op" DOCKER-USER -i "$br" -d "$cidr" -j DROP
+  done
+  existan_ipt_rule "$op" DOCKER-USER -i "$br" -o "$br" -j ACCEPT
+}
+
+existan_firewall_apply_net() {
+  local net="$1" internal="${2:-true}" br
+  if [ -z "${EXISTAN_BIN_IPTABLES:-}" ] && ! command -v iptables >/dev/null 2>&1; then
+    if [ "$internal" = "false" ]; then
+      die "iptables is required to firewall egress network ${net}"
+    fi
+    log WARN "iptables not found; skipping host firewall rules for ${net}"
+    return 0
+  fi
+  br="$(existan_net_bridge_iface "$net")" || { log WARN "no bridge for ${net}; firewall skipped"; return 0; }
+  existan_cmd_iptables -N DOCKER-USER 2>/dev/null || true
+  existan_firewall_rules I "$br"
+  log OK "host firewall rules applied for ${net} (${br})"
+}
+
+existan_firewall_remove_net() {
+  local net="$1" br
+  if [ -z "${EXISTAN_BIN_IPTABLES:-}" ] && ! command -v iptables >/dev/null 2>&1; then
+    return 0
+  fi
+  br="$(existan_net_bridge_iface "$net")" || return 0
+  existan_firewall_rules D "$br"
+}
+
+existan_firewall_apply_all() {
+  local slug_dir slug
+  [ -d "$EXISTAN_ORGS_ROOT" ] || return 0
+  for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
+    [ -d "$slug_dir" ] || continue
+    slug="$(basename "$slug_dir")"
+    existan_slug_ok "$slug" || continue
+    if existan_cmd_docker network inspect "$(existan_network_name "$slug")" >/dev/null 2>&1; then
+      if existan_org_wants_egress "$slug"; then
+        existan_firewall_apply_net "$(existan_network_name "$slug")" false
+      else
+        existan_firewall_apply_net "$(existan_network_name "$slug")" true
+      fi
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
 # Docker run flags for an org (printed as lines for tests / assembly)
 # ---------------------------------------------------------------------------
 existan_org_run_args() {
   local slug="$1"
-  local name net data_dir plugins_dir runtime
+  local name net data_dir plugins_dir runtime mem
   name="$(existan_container_name "$slug")"
   net="$(existan_network_name "$slug")"
   data_dir="$(existan_org_data "$slug")"
   plugins_dir="$(existan_org_plugins "$slug")"
   runtime="${EXISTAN_RUNTIME:-runsc}"
+  mem="${EXISTAN_ORG_MEMORY:-256m}"
 
   cat <<EOF
 --name
@@ -435,8 +800,13 @@ ${name}
 --security-opt
 no-new-privileges:true
 --pids-limit=128
---memory=256m
+--memory=${mem}
+--memory-swap=${mem}
 --cpus=1
+--log-opt
+max-size=10m
+--log-opt
+max-file=3
 --restart
 unless-stopped
 --network
@@ -459,23 +829,34 @@ EXISTAN_PLUGINS_DIR=/plugins
 EXISTAN_AUTH=1
 --env
 EXISTAN_COOKIE_SECURE=1
+--env
+EXISTAN_SETUP_TOKEN
 --label
 existan.org=${slug}
 EOF
 
-  # Optional per-org allowlist (from org.env) — never pass B2 secrets.
-  local envf allow
-  envf="$(existan_org_env "$slug")"
-  if [ -f "$envf" ]; then
-    allow="$(
-      set -a
-      # shellcheck disable=SC1090
-      . "$envf"
-      set +a
-      printf '%s' "${EXISTAN_PLUGIN_HTTP_ALLOWLIST:-}"
-    )"
-    if [ -n "$allow" ]; then
-      printf '%s\n' --env "EXISTAN_PLUGIN_HTTP_ALLOWLIST=${allow}"
-    fi
+  local allow
+  allow="$(existan_org_allowlist "$slug")"
+  if [ -n "$allow" ]; then
+    printf '%s\n' --env "EXISTAN_PLUGIN_HTTP_ALLOWLIST=${allow}"
   fi
+}
+
+# Single guarded entry point for starting an org container. The setup token is
+# passed through the docker client's environment, not argv.
+existan_run_org_container() {
+  local slug="$1" line image token
+  local -a run_args=()
+  existan_meta_ensure "$slug"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    run_args+=("$line")
+  done < <(existan_org_run_args "$slug")
+  image="$(existan_image_ref)"
+  existan_assert_no_secrets_in_argv "${run_args[@]}" "$image"
+  token="$(existan_env_get "$(existan_org_meta "$slug")" setup_token)"
+  (
+    export EXISTAN_SETUP_TOKEN="$token"
+    existan_cmd_docker run -d "${run_args[@]}" "$image"
+  )
 }
