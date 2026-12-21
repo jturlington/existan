@@ -290,7 +290,7 @@ end)
         .body(Body::from(
             serde_json::to_vec(&json!({
                 "email": "admin@example.com",
-                "password": "adminpass",
+                "password": "adminpass1234",
                 "display_name": "Admin"
             }))
             .unwrap(),
@@ -343,6 +343,7 @@ end)
 async fn plugin_http_allowlist_blocks_and_allows() {
     let _guard = env_lock().lock().unwrap();
     std::env::remove_var("EXISTAN_PLUGIN_HTTP_ALLOWLIST");
+    std::env::set_var("EXISTAN_PLUGIN_HTTP_ALLOW_PRIVATE", "1");
 
     let dir = tempdir().unwrap();
     write_plugin(

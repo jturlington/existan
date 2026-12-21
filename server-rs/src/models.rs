@@ -25,6 +25,8 @@ pub struct RequestActor {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// Optional project allowlist for scoped agent tokens (L8). `None` = all projects.
+    pub project_scope: Option<Vec<i64>>,
 }
 
 impl RequestActor {
@@ -34,6 +36,7 @@ impl RequestActor {
             id: LOCAL_USER_ID.into(),
             name: LOCAL_USER_EMAIL.into(),
             role: "admin".into(),
+            project_scope: None,
         }
     }
 
@@ -43,6 +46,15 @@ impl RequestActor {
             id: user.id.clone(),
             name: user.display_name.clone(),
             role: user.role.clone(),
+            project_scope: None,
+        }
+    }
+
+    pub fn allows_project(&self, project_id: i64) -> bool {
+        match &self.project_scope {
+            None => true,
+            Some(ids) if ids.is_empty() => true,
+            Some(ids) => ids.contains(&project_id),
         }
     }
 
@@ -170,6 +182,8 @@ pub struct AgentRow {
     pub webhook_secret: Option<String>,
     pub webhook_events: Option<Vec<String>>,
     pub webhook_project_ids: Option<Vec<i64>>,
+    pub token_expires_at: Option<String>,
+    pub token_project_ids: Option<Vec<i64>>,
 }
 
 impl AgentRow {
@@ -569,6 +583,8 @@ pub struct AuthBody {
     pub code: Option<String>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
+    /// One-time bootstrap token from `EXISTAN_SETUP_TOKEN` (multi-org create).
+    pub setup_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,6 +663,10 @@ pub struct CreateAgentBody {
     pub webhook_url: Option<String>,
     pub webhook_events: Option<Value>,
     pub webhook_project_ids: Option<Value>,
+    /// Optional agent token expiry in hours (1..=8760).
+    pub expires_in_hours: Option<i64>,
+    /// Optional project scope for the agent token (L8).
+    pub project_ids: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]

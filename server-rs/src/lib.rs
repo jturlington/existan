@@ -2,6 +2,7 @@ pub mod auth;
 pub mod console;
 pub mod custom_fields;
 pub mod db;
+pub mod http_security;
 pub mod import;
 pub mod mcp;
 pub mod metrics;

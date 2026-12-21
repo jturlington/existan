@@ -191,14 +191,14 @@ async fn open_mode_order_hide_archive_roundtrip() {
 async fn preferences_isolated_between_users_viewer_can_reorder_and_hide() {
     let db = Db::open_in_memory().unwrap();
     let (_admin, admin_token) = db
-        .setup_admin("admin@example.com", "Admin", "adminpass")
+        .setup_admin("admin@example.com", "Admin", "adminpass1234")
         .unwrap();
     let viewer = db
-        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass", "viewer")
+        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass12", "viewer")
         .unwrap();
     let viewer_token = db.create_session(&viewer.id).unwrap();
     let member = db
-        .create_user_with_password("member@example.com", "Member", "memberpass", "member")
+        .create_user_with_password("member@example.com", "Member", "memberpass12", "member")
         .unwrap();
     let member_token = db.create_session(&member.id).unwrap();
     let app = auth_app_from(db);

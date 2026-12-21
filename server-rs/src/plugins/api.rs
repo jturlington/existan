@@ -1,15 +1,15 @@
 //! `existan.*` Lua API: log/on, cards, comments, projects, kv, mcp_tool, route, http.
 
 use super::context::{
-    build_after_comment_ctx, build_after_move_ctx, card_context, column_context, plugin_actor,
+    build_after_comment_ctx, build_after_move_ctx, card_context, column_context, plugin_actor_for,
     project_context,
 };
 use super::{
-    is_builtin_mcp_tool, json_to_lua, known_events, lua_to_json_full, normalize_plugin_route_path,
-    push_plugin_error, schedule_after_from_mutation, with_paused_guards, McpToolSpec,
-    PluginErrorEntry, RegisteredHttpRoute, RegisteredMcpTool, SharedDb, SharedPluginEngine,
-    EVENT_AFTER_CARD_MOVE, EVENT_AFTER_COMMENT_CREATE, PLUGIN_HTTP_MAX_BODY_BYTES,
-    PLUGIN_HTTP_TIMEOUT_SECS,
+    current_caller_role, is_builtin_mcp_tool, json_to_lua, known_events, lua_to_json_full,
+    normalize_plugin_route_path, push_plugin_error, schedule_after_from_mutation,
+    with_paused_guards, McpToolSpec, PluginErrorEntry, RegisteredHttpRoute, RegisteredMcpTool,
+    SharedDb, SharedPluginEngine, EVENT_AFTER_CARD_MOVE, EVENT_AFTER_COMMENT_CREATE,
+    PLUGIN_HTTP_MAX_BODY_BYTES, PLUGIN_HTTP_TIMEOUT_SECS,
 };
 use crate::console::emit_event;
 use crate::db::Db;
@@ -149,6 +149,10 @@ fn install_mcp_tool_api(
             LuaValue::Nil => json!({"type": "object", "properties": {}}),
             other => lua_to_json_full(lua, other)?,
         };
+        let min_role = spec
+            .get::<Option<String>>("min_role")?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "viewer" | "member" | "admin"));
 
         if is_builtin_mcp_tool(&name) {
             let msg = format!(
@@ -179,6 +183,7 @@ fn install_mcp_tool_api(
                     name,
                     description,
                     input_schema,
+                    min_role,
                 },
                 handler,
             },
@@ -197,38 +202,67 @@ fn install_route_api(
     load_warnings: Arc<Mutex<VecDeque<PluginErrorEntry>>>,
 ) -> mlua::Result<()> {
     let plugin_id = plugin_id.to_string();
-    let route_fn = lua.create_function(move |_lua, (method, path, handler): (String, String, Function)| {
-        let method = method.trim().to_ascii_uppercase();
-        if !matches!(
-            method.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
-        ) {
-            return Err(mlua::Error::runtime(format!(
-                "unsupported HTTP method '{method}' (plugin {plugin_id})"
-            )));
-        }
-        let path = normalize_plugin_route_path(&path).map_err(mlua::Error::runtime)?;
-        let mut guard = http_routes
-            .lock()
-            .map_err(|_| mlua::Error::runtime("plugin route registry poisoned"))?;
-        if guard
-            .iter()
-            .any(|r| r.method == method && r.path == path)
-        {
-            let msg = format!("route {method} {path} already registered; ignoring duplicate");
-            emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
-            if let Ok(mut w) = load_warnings.lock() {
-                push_plugin_error(&mut w, "route", &msg);
+    // Support existan.route(method, path, handler) and
+    // existan.route({ method=, path=, min_role= }, handler).
+    let route_fn = lua.create_function(
+        move |lua, (a, b, c): (LuaValue, LuaValue, Option<Function>)| {
+            let (method, path, handler, min_role) = match (a, b, c) {
+                (LuaValue::Table(spec), LuaValue::Function(handler), None) => {
+                    let method: String = spec
+                        .get::<Option<String>>("method")?
+                        .ok_or_else(|| mlua::Error::runtime("route requires method"))?;
+                    let path: String = spec
+                        .get::<Option<String>>("path")?
+                        .ok_or_else(|| mlua::Error::runtime("route requires path"))?;
+                    let min_role = spec
+                        .get::<Option<String>>("min_role")?
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| matches!(s.as_str(), "viewer" | "member" | "admin"));
+                    (method, path, handler, min_role)
+                }
+                (LuaValue::String(method), LuaValue::String(path), Some(handler)) => {
+                    (method.to_string_lossy(), path.to_string_lossy(), handler, None)
+                }
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "route expects (method, path, handler) or (spec_table, handler)",
+                    ));
+                }
+            };
+            let _ = lua;
+            let method = method.trim().to_ascii_uppercase();
+            if !matches!(
+                method.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+            ) {
+                return Err(mlua::Error::runtime(format!(
+                    "unsupported HTTP method '{method}' (plugin {plugin_id})"
+                )));
             }
-            return Ok(());
-        }
-        guard.push(RegisteredHttpRoute {
-            method,
-            path,
-            handler,
-        });
-        Ok(())
-    })?;
+            let path = normalize_plugin_route_path(&path).map_err(mlua::Error::runtime)?;
+            let mut guard = http_routes
+                .lock()
+                .map_err(|_| mlua::Error::runtime("plugin route registry poisoned"))?;
+            if guard
+                .iter()
+                .any(|r| r.method == method && r.path == path)
+            {
+                let msg = format!("route {method} {path} already registered; ignoring duplicate");
+                emit_event("[PLUGIN]", format!("[{plugin_id}] [error] {msg}"));
+                if let Ok(mut w) = load_warnings.lock() {
+                    push_plugin_error(&mut w, "route", &msg);
+                }
+                return Ok(());
+            }
+            guard.push(RegisteredHttpRoute {
+                method,
+                path,
+                handler,
+                min_role,
+            });
+            Ok(())
+        },
+    )?;
     existan.set("route", route_fn)?;
     Ok(())
 }
@@ -300,13 +334,6 @@ fn perform_plugin_http_request(
     headers: &Map<String, Value>,
     body: Option<&[u8]>,
 ) -> Result<Value, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
-    if !host_allowed(&parsed) {
-        return Err(
-            "HTTP host not allowed (configure EXISTAN_PLUGIN_HTTP_ALLOWLIST)".into(),
-        );
-    }
-
     let method = method.to_string();
     let url = url.to_string();
     let header_pairs: Vec<(String, String)> = headers
@@ -314,6 +341,9 @@ fn perform_plugin_http_request(
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
         .collect();
     let body = body.map(|b| b.to_vec());
+    let mut policy = crate::http_security::OutboundHttpPolicy::for_plugins();
+    policy.timeout = Duration::from_secs(PLUGIN_HTTP_TIMEOUT_SECS);
+    policy.max_body_bytes = PLUGIN_HTTP_MAX_BODY_BYTES;
 
     let handle = std::thread::spawn(move || -> Result<Value, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -321,41 +351,14 @@ fn perform_plugin_http_request(
             .build()
             .map_err(|e| e.to_string())?;
         rt.block_on(async move {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(PLUGIN_HTTP_TIMEOUT_SECS))
-                .user_agent("existan-plugins/1.0")
-                .build()
-                .map_err(|e| e.to_string())?;
-
-            let mut builder = match method.as_str() {
-                "GET" => client.get(&url),
-                "POST" => client.post(&url),
-                "PUT" => client.put(&url),
-                "PATCH" => client.patch(&url),
-                "DELETE" => client.delete(&url),
-                other => return Err(format!("unsupported HTTP method '{other}'")),
-            };
-            for (k, v) in &header_pairs {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            if let Some(b) = body {
-                builder = builder.body(b);
-            }
-
-            let resp = builder.send().await.map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            let mut resp_headers = Map::new();
-            for (k, v) in resp.headers().iter() {
-                if let Ok(s) = v.to_str() {
-                    resp_headers.insert(k.to_string(), Value::String(s.to_string()));
-                }
-            }
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-            if bytes.len() > PLUGIN_HTTP_MAX_BODY_BYTES {
-                return Err(format!(
-                    "HTTP response body exceeds {PLUGIN_HTTP_MAX_BODY_BYTES} bytes"
-                ));
-            }
+            let (status, resp_headers, bytes) = crate::http_security::hardened_request(
+                &method,
+                &url,
+                &header_pairs,
+                body,
+                &policy,
+            )
+            .await?;
             let body_str = String::from_utf8_lossy(&bytes).into_owned();
             Ok(json!({
                 "status": status,
@@ -368,36 +371,6 @@ fn perform_plugin_http_request(
     handle
         .join()
         .map_err(|_| "HTTP request thread panicked".to_string())?
-}
-
-fn host_allowed(url: &reqwest::Url) -> bool {
-    let allowlist = match std::env::var("EXISTAN_PLUGIN_HTTP_ALLOWLIST") {
-        Ok(v) if !v.trim().is_empty() => v,
-        _ => return false,
-    };
-    let entries: Vec<String> = allowlist
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if entries.iter().any(|e| e == "*") {
-        return true;
-    }
-    let host = match url.host_str() {
-        Some(h) => h.to_ascii_lowercase(),
-        None => return false,
-    };
-    let host_port = match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.clone(),
-    };
-    entries.iter().any(|entry| {
-        if entry.contains(':') {
-            entry == &host_port
-        } else {
-            entry == &host
-        }
-    })
 }
 
 fn install_cards_api(
@@ -478,7 +451,7 @@ fn install_cards_api(
         let db = db.clone();
         let plugin_id = plugin_id.to_string();
         let update = lua.create_function(move |lua, (card_id, patch): (i64, Table)| {
-            let actor = plugin_actor(&plugin_id);
+            let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let mut body = table_to_card_patch(lua, &patch)?;
             let card_json = with_db_lua(&db, |db| {
                 if let Some(ref names) = body.tag_ids.clone() {
@@ -551,7 +524,7 @@ fn install_cards_api(
         let db = db.clone();
         let plugin_id = plugin_id.to_string();
         let move_fn = lua.create_function(move |lua, (card_id, column): (i64, String)| {
-            let actor = plugin_actor(&plugin_id);
+            let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let (card_json, after_ctx) = with_db_lua(&db, |db| {
                 let existing = db.get_card(card_id).map_err(|e| e.to_string())?;
                 let project_id = existing
@@ -643,7 +616,7 @@ fn install_comments_api(
     let comments = lua.create_table()?;
     let plugin_id = plugin_id.to_string();
     let add = lua.create_function(move |lua, (card_id, body): (i64, String)| {
-        let actor = plugin_actor(&plugin_id);
+        let actor = plugin_actor_for(&plugin_id, &current_caller_role());
         let (comment_json, after_ctx) = with_db_lua(&db, |db| {
             let comment = db
                 .create_comment_as(card_id, &body, &actor)

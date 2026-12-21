@@ -18,6 +18,10 @@ async fn main() {
             argv.next();
             run_import_cli(argv.collect()).await;
         }
+        Some("healthcheck") => {
+            argv.next();
+            run_healthcheck();
+        }
         Some("-h") | Some("--help") | Some("help") => {
             print_help();
         }
@@ -39,6 +43,34 @@ async fn main() {
     }
 }
 
+/// Lightweight HEALTHCHECK without curl (L6): TCP connect to local listen port.
+fn run_healthcheck() {
+    let host = std::env::var("EXISTAN_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("EXISTAN_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8765);
+    // Prefer loopback for health even when the server binds 0.0.0.0.
+    let connect_host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+    let addr = format!("{connect_host}:{port}");
+    match std::net::TcpStream::connect_timeout(
+        &addr.parse().unwrap_or_else(|_| {
+            std::net::SocketAddr::from(([127, 0, 0, 1], port))
+        }),
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("healthcheck failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_help() {
     eprintln!(
         "existan - local-first Rust + SQLite backend (Step 4)\n\
@@ -46,8 +78,10 @@ fn print_help() {
          Usage:\n\
            existan                 Start HTTP server (default)\n\
            existan serve           Start HTTP server\n\
+           existan healthcheck     TCP probe for Docker HEALTHCHECK\n\
            existan import-supabase [options]\n\
            existan --help\n\
+           EXISTAN_SETUP_TOKEN     Optional one-time admin setup token\n\
          \n\
          Server env:\n\
            EXISTAN_DB_PATH         SQLite file (default: existan.db)\n\

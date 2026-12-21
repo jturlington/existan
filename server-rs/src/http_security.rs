@@ -1,0 +1,363 @@
+//! Shared outbound HTTP hardening: allowlist + SSRF IP checks + redirect policy.
+//! Used by plugin `existan.http.request` and agent webhook delivery.
+
+use reqwest::redirect::Policy;
+use serde_json::{Map, Value};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
+pub const WEBHOOK_MAX_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct OutboundHttpPolicy {
+    /// Host allowlist entries (`host`, `host:port`). Empty = deny all (plugins).
+    pub allowlist: Vec<String>,
+    /// When true, `*` in allowlist (or empty allowlist for webhooks) is permitted
+    /// only if `EXISTAN_PLUGIN_HTTP_ALLOW_ALL=1` / `EXISTAN_WEBHOOK_ALLOW_PRIVATE=1`.
+    pub allow_all_hosts: bool,
+    /// Permit non-public resolved IPs (loopback/RFC1918/etc.) for local tests.
+    pub allow_private_ips: bool,
+    /// Prefer HTTPS; when true, reject plain `http://` unless allow_private_ips.
+    pub require_https: bool,
+    pub timeout: Duration,
+    pub max_body_bytes: usize,
+    pub user_agent: String,
+    pub max_redirects: usize,
+}
+
+impl OutboundHttpPolicy {
+    pub fn for_plugins() -> Self {
+        let allow_all = env_truthy("EXISTAN_PLUGIN_HTTP_ALLOW_ALL");
+        let allow_private = env_truthy("EXISTAN_PLUGIN_HTTP_ALLOW_PRIVATE")
+            || env_truthy("EXISTAN_HTTP_ALLOW_PRIVATE");
+        let allowlist = parse_allowlist_env("EXISTAN_PLUGIN_HTTP_ALLOWLIST");
+        Self {
+            allowlist,
+            allow_all_hosts: allow_all,
+            allow_private_ips: allow_private,
+            require_https: false,
+            timeout: Duration::from_secs(5),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            user_agent: "existan-plugins/1.0".into(),
+            max_redirects: 3,
+        }
+    }
+
+    pub fn for_webhooks() -> Self {
+        let allow_private = env_truthy("EXISTAN_WEBHOOK_ALLOW_PRIVATE")
+            || env_truthy("EXISTAN_HTTP_ALLOW_PRIVATE");
+        Self {
+            allowlist: Vec::new(),
+            allow_all_hosts: true, // URL chosen by admin; still IP-validated unless private allowed
+            allow_private_ips: allow_private,
+            require_https: !allow_private,
+            timeout: Duration::from_secs(5),
+            max_body_bytes: WEBHOOK_MAX_BODY_BYTES,
+            user_agent: "existan-webhooks/1.0".into(),
+            max_redirects: 0,
+        }
+    }
+}
+
+pub fn env_truthy(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let t = v.trim();
+            !t.is_empty()
+                && t != "0"
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+                && !t.eq_ignore_ascii_case("off")
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn parse_allowlist_env(name: &str) -> Vec<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// True if the IP is not safe for tenant egress (SSRF).
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        return true;
+    }
+    if ip.is_private() || ip.is_link_local() {
+        return true;
+    }
+    // CGNAT 100.64.0.0/10
+    if o[0] == 100 && (64..128).contains(&o[1]) {
+        return true;
+    }
+    // 0.0.0.0/8, 192.0.0.0/24, 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 240.0.0.0/4
+    if o[0] == 0
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 240
+    {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    // IPv4-mapped
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segments = ip.segments();
+    // Link-local fe80::/10
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // ULA fc00::/7
+    if (segments[0] & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    // IPv4-compatible deprecated / site-local deprecated
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    false
+}
+
+pub fn host_matches_allowlist(url: &reqwest::Url, allowlist: &[String], allow_all: bool) -> bool {
+    if allowlist.iter().any(|e| e == "*") {
+        return allow_all;
+    }
+    if allowlist.is_empty() {
+        return allow_all;
+    }
+    let host = match url.host_str() {
+        Some(h) => h.to_ascii_lowercase(),
+        None => return false,
+    };
+    let host_port = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    allowlist.iter().any(|entry| {
+        if entry == "*" {
+            allow_all
+        } else if entry.contains(':') {
+            entry == &host_port
+        } else {
+            entry == &host
+        }
+    })
+}
+
+pub fn validate_url_policy(url: &reqwest::Url, policy: &OutboundHttpPolicy) -> Result<(), String> {
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            if policy.require_https && !policy.allow_private_ips {
+                return Err("HTTP URLs are not allowed (use https://)".into());
+            }
+        }
+        other => return Err(format!("unsupported URL scheme '{other}'")),
+    }
+    if url.username() != "" || url.password().is_some() {
+        return Err("URLs with embedded credentials are not allowed".into());
+    }
+    if !host_matches_allowlist(url, &policy.allowlist, policy.allow_all_hosts) {
+        return Err(
+            "HTTP host not allowed (configure EXISTAN_PLUGIN_HTTP_ALLOWLIST / ALLOW_ALL)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve DNS and reject blocked IPs. Returns pinned socket addresses.
+pub async fn resolve_public_addrs(
+    url: &reqwest::Url,
+    policy: &OutboundHttpPolicy,
+) -> Result<Vec<SocketAddr>, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut addrs = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolve failed: {e}"))?
+        .collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err("DNS resolve returned no addresses".into());
+    }
+    for addr in &addrs {
+        if is_blocked_ip(addr.ip()) && !policy.allow_private_ips {
+            return Err(format!(
+                "refusing to connect to non-public address {}",
+                addr.ip()
+            ));
+        }
+    }
+    // Prefer stable order
+    addrs.sort_by_key(|a| a.to_string());
+    Ok(addrs)
+}
+
+fn redact_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            u.set_query(None);
+            u.set_fragment(None);
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        Err(_) => "[invalid-url]".into(),
+    }
+}
+
+pub fn redact_error_url(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+/// Perform a single hardened request. Disables automatic redirects; optionally
+/// follows a small number of redirects with full re-validation each hop.
+pub async fn hardened_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    policy: &OutboundHttpPolicy,
+) -> Result<(u16, Map<String, Value>, Vec<u8>), String> {
+    let mut current = url.to_string();
+    let mut method = method.to_ascii_uppercase();
+    let mut body = body;
+    for hop in 0..=policy.max_redirects {
+        let parsed = reqwest::Url::parse(&current).map_err(|e| format!("invalid URL: {e}"))?;
+        validate_url_policy(&parsed, policy)?;
+        let addrs = resolve_public_addrs(&parsed, policy).await?;
+        let pinned = addrs[0];
+
+        let client = reqwest::Client::builder()
+            .timeout(policy.timeout)
+            .redirect(Policy::none())
+            .user_agent(&policy.user_agent)
+            .resolve(parsed.host_str().unwrap_or(""), pinned)
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let mut builder = match method.as_str() {
+            "GET" => client.get(parsed.clone()),
+            "POST" => client.post(parsed.clone()),
+            "PUT" => client.put(parsed.clone()),
+            "PATCH" => client.patch(parsed.clone()),
+            "DELETE" => client.delete(parsed.clone()),
+            "HEAD" => client.head(parsed.clone()),
+            other => return Err(format!("unsupported HTTP method '{other}'")),
+        };
+        for (k, v) in headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if let Some(ref b) = body {
+            builder = builder.body(b.clone());
+        }
+
+        let resp = builder.send().await.map_err(redact_error_url)?;
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= policy.max_redirects {
+                return Err("too many redirects".into());
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect without Location".to_string())?;
+            let next = parsed
+                .join(loc)
+                .map_err(|e| format!("invalid redirect Location: {e}"))?;
+            // Switch to GET on 302/303 per common client behavior for safety.
+            if matches!(status.as_u16(), 302 | 303) {
+                method = "GET".into();
+                body = None;
+            }
+            current = next.to_string();
+            continue;
+        }
+
+        let mut resp_headers = Map::new();
+        for (k, v) in resp.headers().iter() {
+            if let Ok(s) = v.to_str() {
+                resp_headers.insert(k.to_string(), Value::String(s.to_string()));
+            }
+        }
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        if bytes.len() > policy.max_body_bytes {
+            return Err(format!(
+                "HTTP response body exceeds {} bytes",
+                policy.max_body_bytes
+            ));
+        }
+        return Ok((status.as_u16(), resp_headers, bytes.to_vec()));
+    }
+    Err(format!("redirect loop for {}", redact_url(url)))
+}
+
+pub fn validate_webhook_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid webhook_url: {e}"))?;
+    let policy = OutboundHttpPolicy::for_webhooks();
+    validate_url_policy(&parsed, &policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_private_and_metadata() {
+        assert!(is_blocked_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_blocked_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_ip("100.64.1.1".parse().unwrap()));
+        assert!(is_blocked_ip("::1".parse().unwrap()));
+        assert!(is_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_blocked_ip("fe80::1".parse().unwrap()));
+        assert!(!is_blocked_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_blocked_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn star_requires_allow_all() {
+        let url = reqwest::Url::parse("https://example.com").unwrap();
+        assert!(!host_matches_allowlist(&url, &["*".into()], false));
+        assert!(host_matches_allowlist(&url, &["*".into()], true));
+        assert!(host_matches_allowlist(
+            &url,
+            &["example.com".into()],
+            false
+        ));
+    }
+
+    #[test]
+    fn webhook_https_required_by_default() {
+        let err = validate_webhook_url("http://example.com/hook").unwrap_err();
+        assert!(err.to_lowercase().contains("http"));
+        validate_webhook_url("https://example.com/hook").unwrap();
+    }
+}

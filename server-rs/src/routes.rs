@@ -1,8 +1,9 @@
 //! HTTP routes matching the `kanban.py` / `web` JSON contract.
 
 use crate::auth::{
-    json_with_cookie, parse_cookie, request_wants_secure_cookie, session_clear_cookie,
-    session_set_cookie, SESSION_COOKIE, SESSION_TTL_SECS,
+    argon2_semaphore, clamp_invite_expiry_hours, constant_time_eq_str, dummy_password_verify,
+    global_auth_limiter, json_with_cookie, parse_session_cookie, request_wants_secure_cookie,
+    same_origin_ok, session_clear_cookie, session_set_cookie, verify_password, SESSION_TTL_SECS,
 };
 use crate::console::{actor_label, emit_access, emit_event};
 use crate::db::{Db, DbError};
@@ -354,6 +355,7 @@ async fn resolve_actor_optional(
                 id: agent.id,
                 name: agent.name,
                 role: agent.role,
+                project_scope: agent.token_project_ids,
             }));
         }
     }
@@ -362,7 +364,7 @@ async fn resolve_actor_optional(
         return Ok(Some(RequestActor::local_user()));
     }
 
-    if let Some(raw) = parse_cookie(&parts.headers, SESSION_COOKIE) {
+    if let Some(raw) = parse_session_cookie(&parts.headers) {
         if let Some(user) = with_db(state, |db| db.resolve_session_token(raw))? {
             return Ok(Some(RequestActor::from_user(&user)));
         }
@@ -385,7 +387,29 @@ impl FromRequestParts<AppState> for AuthActor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        Ok(AuthActor(resolve_actor(state, parts).await?))
+        let actor = resolve_actor(state, parts).await?;
+        // M11: cookie-authenticated mutating requests must be same-origin.
+        // Bearer/agent tokens are not subject to browser CSRF via cookies.
+        let method = &parts.method;
+        let is_mutating = !matches!(
+            *method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
+        if is_mutating && !actor.is_agent() {
+            let has_bearer = parts
+                .headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.starts_with("Bearer "))
+                .unwrap_or(false);
+            let has_cookie = parse_session_cookie(&parts.headers).is_some();
+            if has_cookie && !has_bearer && !same_origin_ok(&parts.headers) {
+                return Err(ApiError(DbError::Forbidden(
+                    "Cross-site requests are not allowed for cookie sessions.".into(),
+                )));
+            }
+        }
+        Ok(AuthActor(actor))
     }
 }
 
@@ -621,12 +645,24 @@ fn normalize_webhook_project_ids(value: Option<&Value>) -> Result<Option<Vec<i64
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let journal = with_db(&state, |db| db.journal_mode()).unwrap_or_else(|_| "unknown".into());
-    Json(json!({
-        "ok": true,
-        "engine": "rust-sqlite",
-        "journal_mode": journal,
-    }))
+    // Never panic on a poisoned lock — report degraded health instead (M13).
+    let journal = match state.db.lock() {
+        Ok(db) => db.journal_mode().unwrap_or_else(|_| "unknown".into()),
+        Err(_) => "lock-poisoned".to_string(),
+    };
+    let ok = journal != "lock-poisoned";
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(json!({
+            "ok": ok,
+            "engine": "rust-sqlite",
+            "journal_mode": journal,
+        })),
+    )
 }
 
 /// GET /api/plugins — plugin registry status (any authenticated actor).
@@ -715,6 +751,15 @@ async fn plugin_http_route(
     )
 }
 
+fn role_rank(role: &str) -> u8 {
+    match role {
+        "admin" => 3,
+        "member" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
 fn dispatch_plugin_http(
     state: &AppState,
     actor: &RequestActor,
@@ -747,10 +792,24 @@ fn dispatch_plugin_http(
             .map_err(|e| ApiError(DbError::NotFound(e)))?
     };
 
-    let (handler, lua) = found;
+    let (handler, lua, min_role) = found;
+    // H11: non-GET/HEAD require write by default; honor optional min_role.
+    let required = min_role.unwrap_or_else(|| {
+        if matches!(*method, Method::GET | Method::HEAD) {
+            "viewer".into()
+        } else {
+            "member".into()
+        }
+    });
+    if role_rank(&actor.role) < role_rank(&required) {
+        return Err(ApiError(DbError::Forbidden(format!(
+            "Plugin route requires role '{required}' or higher."
+        ))));
+    }
+
     let actor_json = with_db(state, |db| Ok(actor_context(db, actor)))?;
     let query_map = parse_query_map(query);
-    let header_map = header_map_to_json(headers);
+    let header_map = header_map_to_json_stripped(headers);
     let body_value = parse_plugin_request_body(headers, body);
 
     let req = json!({
@@ -762,9 +821,11 @@ fn dispatch_plugin_http(
         "actor": actor_json,
     });
 
+    crate::plugins::set_caller_role(&actor.role);
     let result = PluginEngine::with_active_engine_shared(&state.plugins, || {
         PluginEngine::invoke_http_route(plugin, &lua, &handler, &req)
     });
+    crate::plugins::clear_caller_role();
 
     match result {
         Ok(resp) => Ok(plugin_http_response_to_axum(resp)),
@@ -825,9 +886,17 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn header_map_to_json(headers: &HeaderMap) -> Map<String, Value> {
+fn header_map_to_json_stripped(headers: &HeaderMap) -> Map<String, Value> {
+    // M10: never forward Cookie / Authorization into plugin handlers.
     let mut out = Map::new();
     for (k, v) in headers.iter() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
         if let Ok(s) = v.to_str() {
             out.insert(k.to_string(), Value::String(s.to_string()));
         }
@@ -853,10 +922,33 @@ fn parse_plugin_request_body(headers: &HeaderMap, body: &Bytes) -> Value {
     }
 }
 
+fn plugin_response_header_allowed(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    // M10: block Set-Cookie and other sensitive hop-by-hop / privilege headers.
+    !matches!(
+        n.as_str(),
+        "set-cookie"
+            | "set-cookie2"
+            | "authorization"
+            | "proxy-authenticate"
+            | "www-authenticate"
+            | "cookie"
+            | "content-security-policy"
+            | "x-frame-options"
+            | "location"
+    )
+}
+
 fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Response {
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
-    let mut builder = Response::builder().status(status);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Content-Security-Policy", "sandbox")
+        .header("X-Content-Type-Options", "nosniff");
     for (k, v) in &resp.headers {
+        if !plugin_response_header_allowed(k) {
+            continue;
+        }
         if let (Ok(name), Ok(value)) = (
             axum::http::HeaderName::try_from(k.as_str()),
             axum::http::HeaderValue::try_from(v.as_str()),
@@ -975,6 +1067,29 @@ async fn auth_mode(State(state): State<AppState>) -> Result<impl IntoResponse, A
     })))
 }
 
+fn client_ip_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn auth_rate_limit_or_err(headers: &HeaderMap, account: &str) -> Result<(), ApiError> {
+    let ip = client_ip_from_headers(headers);
+    let limiter = global_auth_limiter();
+    if !limiter.check_and_hit(&format!("ip:{ip}"))
+        || !limiter.check_and_hit(&format!("acct:{}", account.to_ascii_lowercase()))
+    {
+        return Err(ApiError(DbError::BadRequest(
+            "Too many auth attempts. Try again shortly.".into(),
+        )));
+    }
+    Ok(())
+}
+
 async fn auth_setup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -989,6 +1104,19 @@ async fn auth_setup(
         .email
         .as_deref()
         .ok_or_else(|| ApiError(DbError::BadRequest("Email is required.".into())))?;
+    auth_rate_limit_or_err(&headers, email)?;
+    // H4: when EXISTAN_SETUP_TOKEN is set, require matching setup_token (constant-time).
+    if let Ok(expected) = std::env::var("EXISTAN_SETUP_TOKEN") {
+        let expected = expected.trim();
+        if !expected.is_empty() {
+            let provided = body.setup_token.as_deref().unwrap_or("");
+            if !constant_time_eq_str(expected, provided) {
+                return Err(ApiError(DbError::Unauthorized(
+                    "Invalid or missing setup token.".into(),
+                )));
+            }
+        }
+    }
     let password = body
         .password
         .as_deref()
@@ -1039,8 +1167,45 @@ async fn auth_login(
     let password = body
         .password
         .as_deref()
-        .ok_or_else(|| ApiError(DbError::BadRequest("Password is required.".into())))?;
-    let (user, token) = with_db(&state, |db| db.authenticate_user(email, password))?;
+        .ok_or_else(|| ApiError(DbError::BadRequest("Password is required.".into())))?
+        .to_string();
+    auth_rate_limit_or_err(&headers, email)?;
+
+    // H12: load hash under DB lock, verify Argon2 outside via spawn_blocking + semaphore.
+    let loaded = with_db(&state, |db| db.load_user_for_login(email))?;
+    let (user, hash) = match loaded {
+        Some(v) => v,
+        None => {
+            let _permit = argon2_semaphore()
+                .acquire()
+                .await
+                .map_err(|_| ApiError(DbError::BadRequest("auth overloaded".into())))?;
+            let pw = password.clone();
+            let _ = tokio::task::spawn_blocking(move || dummy_password_verify(&pw))
+                .await
+                .map_err(|_| ApiError(DbError::BadRequest("auth worker failed".into())))?;
+            return Err(ApiError(DbError::Unauthorized(
+                "Invalid email or password.".into(),
+            )));
+        }
+    };
+    {
+        let _permit = argon2_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| ApiError(DbError::BadRequest("auth overloaded".into())))?;
+        let pw = password.clone();
+        let hash_c = hash.clone();
+        let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash_c))
+            .await
+            .map_err(|_| ApiError(DbError::BadRequest("auth worker failed".into())))?;
+        if !ok {
+            return Err(ApiError(DbError::Unauthorized(
+                "Invalid email or password.".into(),
+            )));
+        }
+    }
+    let token = with_db(&state, |db| db.create_session_for_user(&user.id))?;
     let secure = cookie_secure_for(&state, &headers);
     Ok(json_with_cookie(
         StatusCode::OK,
@@ -1057,7 +1222,7 @@ async fn auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(raw) = parse_cookie(&headers, SESSION_COOKIE) {
+    if let Some(raw) = parse_session_cookie(&headers) {
         let _ = with_db(&state, |db| db.delete_session_by_token(raw));
     }
     let secure = cookie_secure_for(&state, &headers);
@@ -1070,6 +1235,7 @@ async fn auth_logout(
 
 async fn auth_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthActor(actor): AuthActor,
     Json(body): Json<AuthBody>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1078,6 +1244,12 @@ async fn auth_password(
             "Agents cannot change passwords.".into(),
         )));
     }
+    if !same_origin_ok(&headers) {
+        return Err(ApiError(DbError::Forbidden(
+            "Cross-site password changes are not allowed.".into(),
+        )));
+    }
+    auth_rate_limit_or_err(&headers, &actor.id)?;
     if !state.auth_enabled {
         return Err(ApiError(DbError::BadRequest(
             "Password changes require auth mode.".into(),
@@ -1091,8 +1263,9 @@ async fn auth_password(
         .as_deref()
         .or(body.password.as_deref())
         .ok_or_else(|| ApiError(DbError::BadRequest("new_password is required.".into())))?;
+    let keep = parse_session_cookie(&headers);
     with_db(&state, |db| {
-        db.change_password(&actor.id, current, new_password)
+        db.change_password(&actor.id, current, new_password, keep)
     })?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1115,6 +1288,7 @@ async fn auth_accept_invite(
         .email
         .as_deref()
         .ok_or_else(|| ApiError(DbError::BadRequest("Email is required.".into())))?;
+    auth_rate_limit_or_err(&headers, email)?;
     let password = body
         .password
         .as_deref()
@@ -1217,7 +1391,10 @@ async fn admin_create_invite(
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_user(&actor)?;
     let role = body.role.as_deref().unwrap_or("member");
-    let expires_secs = body.expires_in_hours.map(|h| h.saturating_mul(3600));
+    let expires_secs = Some(
+        clamp_invite_expiry_hours(body.expires_in_hours)
+            .map_err(|e| ApiError(DbError::BadRequest(e)))?,
+    );
     let (invite, code) = with_db(&state, |db| {
         db.create_invite(&actor.id, body.email.as_deref(), role, expires_secs)
     })?;
@@ -2095,6 +2272,7 @@ async fn create_agent(
     let events = normalize_webhook_events(body.webhook_events.as_ref())?;
     let project_ids = normalize_webhook_project_ids(body.webhook_project_ids.as_ref())?;
     let role = body.role.as_deref().unwrap_or("member");
+    let token_project_ids = normalize_webhook_project_ids(body.project_ids.as_ref())?;
     let (agent, token, webhook_secret) = with_db(&state, |db| {
         db.create_agent(
             &body.name,
@@ -2102,6 +2280,8 @@ async fn create_agent(
             body.webhook_url.as_deref(),
             events,
             project_ids,
+            body.expires_in_hours,
+            token_project_ids,
         )
     })?;
     emit_event(

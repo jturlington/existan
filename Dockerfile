@@ -24,14 +24,15 @@ WORKDIR /src/server-rs
 RUN cargo build --release --locked \
   && strip target/release/existan
 
-# --- Stage 3: minimal non-root runtime ---
+# --- Stage 3: minimal non-root runtime (no curl; built-in healthcheck) ---
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl \
+  && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --system --uid 10001 --home /data --shell /usr/sbin/nologin existan \
   && mkdir -p /data /plugins \
-  && chown existan:existan /data /plugins
+  && chown existan:existan /data /plugins \
+  && find /usr -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 
 COPY --from=builder /src/server-rs/target/release/existan /usr/local/bin/existan
 
@@ -47,6 +48,6 @@ USER existan
 WORKDIR /data
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${EXISTAN_PORT}/api/health" || exit 1
+  CMD ["/usr/local/bin/existan", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/existan"]
