@@ -5,11 +5,11 @@ use super::context::{
     project_context,
 };
 use super::{
-    current_caller_role, is_builtin_mcp_tool, json_to_lua, known_events, lua_to_json_full,
-    normalize_plugin_route_path, push_plugin_error, schedule_after_from_mutation,
-    with_paused_guards, McpToolSpec, PluginErrorEntry, RegisteredHttpRoute, RegisteredMcpTool,
-    SharedDb, SharedPluginEngine, EVENT_AFTER_CARD_MOVE, EVENT_AFTER_COMMENT_CREATE,
-    PLUGIN_HTTP_MAX_BODY_BYTES, PLUGIN_HTTP_TIMEOUT_SECS,
+    current_caller_project_scope, current_caller_role, is_builtin_mcp_tool, json_to_lua,
+    known_events, lua_to_json_full, normalize_plugin_route_path, push_plugin_error,
+    schedule_after_from_mutation, with_paused_guards, McpToolSpec, PluginErrorEntry,
+    RegisteredHttpRoute, RegisteredMcpTool, SharedDb, SharedPluginEngine, EVENT_AFTER_CARD_MOVE,
+    EVENT_AFTER_COMMENT_CREATE, PLUGIN_HTTP_MAX_BODY_BYTES, PLUGIN_HTTP_TIMEOUT_SECS,
 };
 use crate::console::emit_event;
 use crate::db::Db;
@@ -28,7 +28,7 @@ fn require_lua_write() -> mlua::Result<()> {
         id: "plugin-caller".into(),
         name: "plugin-caller".into(),
         role,
-        project_scope: None,
+        project_scope: current_caller_project_scope(),
     };
     if !actor.can_write_board() {
         return Err(mlua::Error::runtime(
@@ -36,6 +36,37 @@ fn require_lua_write() -> mlua::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn lua_scope_actor() -> RequestActor {
+    RequestActor {
+        actor_type: "agent".into(),
+        id: "plugin-caller".into(),
+        name: "plugin-caller".into(),
+        role: current_caller_role(),
+        project_scope: current_caller_project_scope(),
+    }
+}
+
+fn require_lua_project(project_id: i64) -> mlua::Result<()> {
+    if lua_scope_actor().allows_project(project_id) {
+        Ok(())
+    } else {
+        Err(mlua::Error::runtime(
+            "Agent token is not scoped to this project.",
+        ))
+    }
+}
+
+fn require_lua_card_project(db: &Db, card_id: i64) -> mlua::Result<i64> {
+    let card = db
+        .get_card(card_id)
+        .map_err(|e| mlua::Error::runtime(e.to_string()))?;
+    let project_id = card
+        .project_id
+        .ok_or_else(|| mlua::Error::runtime("Card has no project.".to_string()))?;
+    require_lua_project(project_id)?;
+    Ok(project_id)
 }
 
 pub fn install_existan_api(
@@ -405,6 +436,11 @@ fn install_cards_api(
         let get = lua.create_function(move |lua, card_id: i64| {
             with_db_lua(&db, |db| match db.get_card(card_id) {
                 Ok(card) => {
+                    if let Some(pid) = card.project_id {
+                        if !lua_scope_actor().allows_project(pid) {
+                            return Err("Agent token is not scoped to this project.".into());
+                        }
+                    }
                     let v = card_context(db, &card);
                     Ok(Some(v))
                 }
@@ -423,6 +459,7 @@ fn install_cards_api(
         let db = db.clone();
         let list = lua.create_function(
             move |lua, (project_id, opts): (i64, Option<Table>)| {
+                require_lua_project(project_id)?;
                 let column_id = opts
                     .as_ref()
                     .and_then(|t| t.get::<Option<String>>("column_id").ok())
@@ -473,11 +510,9 @@ fn install_cards_api(
             let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let mut body = table_to_card_patch(lua, &patch)?;
             let card_json = with_db_lua(&db, |db| {
+                let project_id = require_lua_card_project(db, card_id)
+                    .map_err(|e| e.to_string())?;
                 if let Some(ref names) = body.tag_ids.clone() {
-                    let existing = db.get_card(card_id).map_err(|e| e.to_string())?;
-                    let project_id = existing
-                        .project_id
-                        .ok_or_else(|| "Card has no project.".to_string())?;
                     body.tag_ids = Some(resolve_tag_names_for_patch(db, project_id, names)?);
                 }
                 let card = db
@@ -496,6 +531,7 @@ fn install_cards_api(
         let add_tag = lua.create_function(move |lua, (card_id, tag): (i64, String)| {
             require_lua_write()?;
             let card_json = with_db_lua(&db, |db| {
+                require_lua_card_project(db, card_id).map_err(|e| e.to_string())?;
                 let card = db
                     .add_card_tag_by_name(card_id, &tag, None)
                     .map_err(|e| e.to_string())?;
@@ -512,6 +548,7 @@ fn install_cards_api(
         let remove_tag = lua.create_function(move |lua, (card_id, tag): (i64, String)| {
             require_lua_write()?;
             let card_json = with_db_lua(&db, |db| {
+                require_lua_card_project(db, card_id).map_err(|e| e.to_string())?;
                 let card = db
                     .remove_card_tag_by_name(card_id, &tag)
                     .map_err(|e| e.to_string())?;
@@ -530,6 +567,7 @@ fn install_cards_api(
                 require_lua_write()?;
                 let json_val = lua_to_json_full(lua, value)?;
                 let card_json = with_db_lua(&db, |db| {
+                    require_lua_card_project(db, card_id).map_err(|e| e.to_string())?;
                     let card = db
                         .set_card_metadata_key(card_id, &key, json_val)
                         .map_err(|e| e.to_string())?;
@@ -549,10 +587,9 @@ fn install_cards_api(
             require_lua_write()?;
             let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let (card_json, after_ctx) = with_db_lua(&db, |db| {
+                let project_id = require_lua_card_project(db, card_id)
+                    .map_err(|e| e.to_string())?;
                 let existing = db.get_card(card_id).map_err(|e| e.to_string())?;
-                let project_id = existing
-                    .project_id
-                    .ok_or_else(|| "Card has no project.".to_string())?;
                 let project = db.get_project(project_id).map_err(|e| e.to_string())?;
                 let from_col_id = existing
                     .column_id
@@ -642,13 +679,12 @@ fn install_comments_api(
         require_lua_write()?;
         let actor = plugin_actor_for(&plugin_id, &current_caller_role());
         let (comment_json, after_ctx) = with_db_lua(&db, |db| {
+            let project_id = require_lua_card_project(db, card_id)
+                .map_err(|e| e.to_string())?;
             let comment = db
                 .create_comment_as(card_id, &body, &actor)
                 .map_err(|e| e.to_string())?;
             let card = db.get_card(card_id).map_err(|e| e.to_string())?;
-            let project_id = card
-                .project_id
-                .ok_or_else(|| "Card has no project.".to_string())?;
             let project = db.get_project(project_id).map_err(|e| e.to_string())?;
             let ctx = build_after_comment_ctx(db, &actor, &project, &card, &comment);
             Ok((
@@ -676,10 +712,12 @@ fn install_projects_api(lua: &Lua, existan: &Table, db: SharedDb) -> mlua::Resul
     {
         let db = db.clone();
         let list = lua.create_function(move |lua, ()| {
+            let actor = lua_scope_actor();
             let values = with_db_lua(&db, |db| {
                 let projects = db.list_projects().map_err(|e| e.to_string())?;
                 Ok(projects
                     .iter()
+                    .filter(|p| actor.allows_project(p.id))
                     .map(project_context)
                     .collect::<Vec<_>>())
             })?;
@@ -691,6 +729,7 @@ fn install_projects_api(lua: &Lua, existan: &Table, db: SharedDb) -> mlua::Resul
     {
         let db = db.clone();
         let columns = lua.create_function(move |lua, project_id: i64| {
+            require_lua_project(project_id)?;
             let values = with_db_lua(&db, |db| {
                 let cols = db.list_columns(project_id).map_err(|e| e.to_string())?;
                 Ok(cols
@@ -735,6 +774,7 @@ fn install_kv_api(
         let db = db.clone();
         let plugin = plugin.clone();
         let set = lua.create_function(move |lua, (key, value): (String, LuaValue)| {
+            require_lua_write()?;
             let json_val = lua_to_json_full(lua, value)?;
             with_db_lua(&db, |db| {
                 db.plugin_kv_set(&plugin, &key, &json_val)
@@ -749,6 +789,7 @@ fn install_kv_api(
         let db = db.clone();
         let plugin = plugin.clone();
         let delete = lua.create_function(move |_lua, key: String| {
+            require_lua_write()?;
             with_db_lua(&db, |db| {
                 db.plugin_kv_delete(&plugin, &key)
                     .map_err(|e| e.to_string())

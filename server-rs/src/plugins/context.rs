@@ -348,6 +348,7 @@ pub fn plugin_actor_for(plugin_id: &str, caller_role: &str) -> RequestActor {
         id: format!("plugin:{plugin_id}"),
         name: format!("plugin:{plugin_id}"),
         role: role.into(),
-        project_scope: None,
+        // Propagate caller's project allowlist so Lua board APIs cannot cross projects.
+        project_scope: crate::plugins::current_caller_project_scope(),
     }
 }

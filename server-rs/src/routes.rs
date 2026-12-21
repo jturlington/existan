@@ -481,6 +481,26 @@ fn require_card_in_scope(
     Ok(card)
 }
 
+fn require_column_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    column_id: &str,
+) -> Result<crate::models::BoardColumn, ApiError> {
+    let column = with_db(state, |db| db.get_column(column_id))?;
+    require_scoped_project(actor, column.project_id)?;
+    Ok(column)
+}
+
+fn require_tag_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    tag_id: &str,
+) -> Result<crate::models::ProjectTag, ApiError> {
+    let tag = with_db(state, |db| db.get_tag(tag_id))?;
+    require_scoped_project(actor, tag.project_id)?;
+    Ok(tag)
+}
+
 /// Shared project create/edit/archive/delete: admin or member (not viewer).
 fn require_project_mutator(actor: &RequestActor) -> Result<(), ApiError> {
     if !actor.is_member_or_admin() {
@@ -666,6 +686,34 @@ fn normalize_webhook_project_ids(value: Option<&Value>) -> Result<Option<Vec<i64
     }
 }
 
+/// Agent token `project_ids`: empty array is reject (deny-all is never useful at create).
+fn normalize_agent_token_project_ids(value: Option<&Value>) -> Result<Option<Vec<i64>>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) if arr.is_empty() => Err(ApiError(DbError::BadRequest(
+            "project_ids must not be an empty array.".into(),
+        ))),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(n) = item.as_i64().filter(|n| *n > 0) else {
+                    return Err(ApiError(DbError::BadRequest(
+                        "project_ids must be an array of positive integers.".into(),
+                    )));
+                };
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            out.sort_unstable();
+            Ok(if out.is_empty() { None } else { Some(out) })
+        }
+        _ => Err(ApiError(DbError::BadRequest(
+            "project_ids must be an array of positive integers.".into(),
+        ))),
+    }
+}
+
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // Never panic on a poisoned lock — report degraded health instead (M13).
     let journal = match state.db.lock() {
@@ -843,11 +891,11 @@ fn dispatch_plugin_http(
         "actor": actor_json,
     });
 
-    crate::plugins::set_caller_role(&actor.role);
+    crate::plugins::set_caller_context(actor);
     let result = PluginEngine::with_active_engine_shared(&state.plugins, || {
         PluginEngine::invoke_http_route(plugin, &lua, &handler, &req)
     });
-    crate::plugins::clear_caller_role();
+    crate::plugins::clear_caller_context();
 
     match result {
         Ok(resp) => Ok(plugin_http_response_to_axum(resp)),
@@ -1090,8 +1138,9 @@ async fn auth_mode(State(state): State<AppState>) -> Result<impl IntoResponse, A
 }
 
 /// N5: ignore XFF unless EXISTAN_TRUST_PROXY=1 (trusted reverse proxy).
-/// When trusted, take the rightmost non-loopback hop and bucket IPv6 by /64.
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
+/// When trusted, take the rightmost non-loopback *valid* IP hop and bucket IPv6 by /64.
+/// Invalid (non-IP) hops are skipped — never used as rate-limit bucket keys.
+pub fn client_ip_from_headers(headers: &HeaderMap) -> String {
     let trust_proxy = crate::http_security::env_truthy("EXISTAN_TRUST_PROXY");
     if !trust_proxy {
         // Fail closed: untrusted peers cannot spoof XFF.
@@ -1109,15 +1158,15 @@ fn client_ip_from_headers(headers: &HeaderMap) -> String {
         if hop.is_empty() {
             continue;
         }
-        if let Ok(addr) = hop.parse::<std::net::IpAddr>() {
-            if addr.is_loopback() {
-                continue;
-            }
-            chosen = Some(addr);
-            break;
+        let Ok(addr) = hop.parse::<std::net::IpAddr>() else {
+            // Skip garbage / non-IP entries; do not use as bucket key.
+            continue;
+        };
+        if addr.is_loopback() {
+            continue;
         }
-        // Non-IP hop — treat as opaque client id.
-        return hop.to_string();
+        chosen = Some(addr);
+        break;
     }
     match chosen {
         Some(std::net::IpAddr::V6(v6)) => {
@@ -1753,6 +1802,7 @@ async fn patch_column(
     Json(body): Json<PatchColumnBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    let _ = require_column_in_scope(&state, &actor, &id)?;
     let wip = match body.wip_limit {
         Some(Value::Null) => Some(None),
         Some(Value::Number(n)) => Some(n.as_i64()),
@@ -1787,6 +1837,7 @@ async fn reorder_project_columns(
     Json(body): Json<ReorderColumnsBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    require_scoped_project(&actor, id)?;
     let columns = with_db(&state, |db| db.reorder_columns(id, &body.column_ids))?;
     emit_event(
         "[COLUMN]",
@@ -1801,6 +1852,7 @@ async fn delete_column(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    let _ = require_column_in_scope(&state, &actor, &id)?;
     with_db(&state, |db| db.delete_column(&id))?;
     emit_event("[COLUMN]", format!("deleted {id}"));
     Ok(Json(json!({ "deleted": true, "id": id })))
@@ -2105,21 +2157,23 @@ async fn claim_next_card(
 
 async fn list_transitions(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let transitions = with_db(&state, |db| db.list_transitions(id))?;
     Ok(Json(json!({ "transitions": transitions })))
 }
 
 async fn list_subtasks(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtasks = with_db(&state, |db| db.list_subtasks(id))?;
     Ok(Json(json!({ "subtasks": subtasks })))
 }
@@ -2131,6 +2185,7 @@ async fn create_subtask(
     Json(body): Json<CreateSubtaskBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtask = with_db(&state, |db| {
         db.create_subtask(id, &body.title, body.position)
     })?;
@@ -2144,6 +2199,7 @@ async fn patch_subtask(
     Json(body): Json<PatchSubtaskBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtask = with_db(&state, |db| {
         db.patch_subtask(
             id,
@@ -2162,6 +2218,7 @@ async fn delete_subtask(
     Path((id, subtask_id)): Path<(i64, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     with_db(&state, |db| db.delete_subtask(id, &subtask_id))?;
     Ok(Json(json!({ "deleted": true, "id": subtask_id })))
 }
@@ -2206,15 +2263,17 @@ async fn delete_comment(
     Path((id, comment_id)): Path<(i64, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     with_db(&state, |db| db.delete_comment(id, &comment_id))?;
     Ok(Json(json!({ "deleted": true, "id": comment_id })))
 }
 
 async fn list_dependencies(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let dependencies = with_db(&state, |db| db.list_dependencies(id))?;
     Ok(Json(json!({ "dependencies": dependencies })))
 }
@@ -2226,6 +2285,7 @@ async fn create_dependency(
     Json(body): Json<DependencyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let relation = body
         .relation_type
         .as_deref()
@@ -2242,6 +2302,8 @@ async fn create_dependency(
             "source_card_id, target_card_id, and relation_type are required.".into(),
         ))
     })?;
+    let _ = require_card_in_scope(&state, &actor, source)?;
+    let _ = require_card_in_scope(&state, &actor, target)?;
     let dependency = with_db(&state, |db| {
         db.create_dependency(id, source, target, relation)
     })?;
@@ -2258,6 +2320,7 @@ async fn delete_dependency(
     Json(body): Json<DependencyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let relation = body
         .relation_type
         .as_deref()
@@ -2278,6 +2341,8 @@ async fn delete_dependency(
             "source_card_id, target_card_id, and relation_type are required.".into(),
         ))
     })?;
+    let _ = require_card_in_scope(&state, &actor, source)?;
+    let _ = require_card_in_scope(&state, &actor, target)?;
     with_db(&state, |db| {
         db.delete_dependency(id, source, target, relation)
     })?;
@@ -2291,7 +2356,7 @@ async fn delete_dependency(
 
 async fn list_tags(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let project_id = q
@@ -2300,6 +2365,7 @@ async fn list_tags(
     if project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, project_id)?;
     let tags = with_db(&state, |db| db.list_tags(project_id))?;
     Ok(Json(json!({ "tags": tags })))
 }
@@ -2313,6 +2379,7 @@ async fn create_tag(
     if body.project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, body.project_id)?;
     let tag = with_db(&state, |db| {
         db.create_tag(body.project_id, &body.name, &body.color_hex)
     })?;
@@ -2325,6 +2392,7 @@ async fn delete_tag(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_tag_in_scope(&state, &actor, &id)?;
     with_db(&state, |db| db.delete_tag(&id))?;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
@@ -2355,7 +2423,7 @@ async fn create_agent(
     let events = normalize_webhook_events(body.webhook_events.as_ref())?;
     let project_ids = normalize_webhook_project_ids(body.webhook_project_ids.as_ref())?;
     let role = body.role.as_deref().unwrap_or("member");
-    let token_project_ids = normalize_webhook_project_ids(body.project_ids.as_ref())?;
+    let token_project_ids = normalize_agent_token_project_ids(body.project_ids.as_ref())?;
     let (agent, token, webhook_secret) = with_db(&state, |db| {
         db.create_agent(
             &body.name,

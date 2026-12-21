@@ -1,12 +1,13 @@
-//! Regression coverage for re-audit findings N1–N8, N10 (server-rs).
+//! Regression coverage for re-audit findings N1–N10 and follow-up gaps (server-rs).
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use existan::db::Db;
-use existan::http_security::{is_blocked_ip, redact_url};
+use existan::http_security::{is_blocked_ip, redact_url, redact_urls_in_text};
 use existan::models::RequestActor;
 use existan::routes::{
-    test_router, test_router_with_auth, test_router_with_plugins_dir_auth,
+    client_ip_from_headers, test_router, test_router_with_auth,
+    test_router_with_plugins_dir_auth,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -343,4 +344,293 @@ async fn n5_xff_ignored_without_trust_proxy() {
         .unwrap();
     let response = app.oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+async fn seed_scoped_two_projects() -> (Db, i64, i64, i64, String) {
+    let db = Db::open_in_memory().unwrap();
+    let p1 = db.list_projects().unwrap()[0].id;
+    let p2 = db
+        .create_project_with_meta("Other", Some("OTH"), None, None)
+        .unwrap()
+        .id;
+    let cols2 = db.list_columns(p2).unwrap();
+    let card2 = db
+        .create_card(&existan::models::CardWriteBody {
+            project_id: Some(p2),
+            title: Some("Other card".into()),
+            column_id: Some(cols2[0].id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_agent, token, _) = db
+        .create_agent("Scoped", "member", None, None, None, None, Some(vec![p1]))
+        .unwrap();
+    (db, p1, p2, card2.id, token)
+}
+
+#[tokio::test]
+async fn nested_rest_routes_enforce_project_scope() {
+    let (db, p1, p2, card2, token) = seed_scoped_two_projects().await;
+    let cols2 = db.list_columns(p2).unwrap();
+    let col2 = cols2[0].id.clone();
+    let tag2 = db.create_tag(p2, "out", "#112233").unwrap();
+    // Admin-scoped token: proves column admin routes fail on scope, not just role.
+    let (_admin_agent, admin_token, _) = db
+        .create_agent(
+            "ScopedAdmin",
+            "admin",
+            None,
+            None,
+            None,
+            None,
+            Some(vec![p1]),
+        )
+        .unwrap();
+    let app = test_router(db);
+
+    let member_cases: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", format!("/api/cards/{card2}/transitions"), None),
+        ("GET", format!("/api/cards/{card2}/subtasks"), None),
+        (
+            "POST",
+            format!("/api/cards/{card2}/subtasks"),
+            Some(json!({ "title": "nope" })),
+        ),
+        ("GET", format!("/api/cards/{card2}/comments"), None),
+        (
+            "POST",
+            format!("/api/cards/{card2}/comments"),
+            Some(json!({ "body": "nope" })),
+        ),
+        (
+            "DELETE",
+            format!("/api/cards/{card2}/comments/fake"),
+            None,
+        ),
+        ("GET", format!("/api/cards/{card2}/dependencies"), None),
+        (
+            "POST",
+            format!("/api/cards/{card2}/dependencies"),
+            Some(json!({
+                "target_card_id": card2,
+                "relation_type": "relates_to"
+            })),
+        ),
+        ("GET", format!("/api/tags?project_id={p2}"), None),
+        (
+            "POST",
+            "/api/tags".into(),
+            Some(json!({
+                "project_id": p2,
+                "name": "blocked",
+                "color_hex": "#ABCDEF"
+            })),
+        ),
+        ("DELETE", format!("/api/tags/{}", tag2.id), None),
+    ];
+
+    for (method, uri, body) in member_cases {
+        let (status, resp) = json_req(app.clone(), method, &uri, body, Some(&token)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} -> {status} {resp}"
+        );
+    }
+
+    let admin_cases: Vec<(&str, String, Option<Value>)> = vec![
+        (
+            "PATCH",
+            format!("/api/columns/{col2}"),
+            Some(json!({ "name": "Nope" })),
+        ),
+        ("DELETE", format!("/api/columns/{col2}"), None),
+        (
+            "POST",
+            format!("/api/projects/{p2}/columns/reorder"),
+            Some(json!({ "column_ids": [col2] })),
+        ),
+    ];
+    for (method, uri, body) in admin_cases {
+        let (status, resp) = json_req(app.clone(), method, &uri, body, Some(&admin_token)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} -> {status} {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_agent_cannot_cross_projects_via_lua_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("scope-probe.lua"),
+        r#"
+existan.route({ method = "GET", path = "/probe", min_role = "viewer" }, function(req)
+  local pid = tonumber(req.query.project_id)
+  local ok, result = pcall(function()
+    return existan.cards.list(pid)
+  end)
+  if not ok then
+    return { status = 403, body = { error = tostring(result) } }
+  end
+  return { status = 200, body = { cards = result } }
+end)
+
+existan.route({ method = "POST", path = "/update", min_role = "member" }, function(req)
+  local card_id = tonumber(req.body.card_id)
+  local ok, result = pcall(function()
+    return existan.cards.update(card_id, { title = "crossed" })
+  end)
+  if not ok then
+    return { status = 403, body = { error = tostring(result) } }
+  end
+  return { status = 200, body = { card = result } }
+end)
+
+existan.route({ method = "GET", path = "/projects", min_role = "viewer" }, function(req)
+  local projects = existan.projects.list()
+  return { status = 200, body = { projects = projects } }
+end)
+"#,
+    )
+    .unwrap();
+
+    let (db, p1, p2, card2, token) = seed_scoped_two_projects().await;
+    let app = test_router_with_plugins_dir_auth(db, dir.path(), false);
+
+    let (status, body) = json_req(
+        app.clone(),
+        "GET",
+        &format!("/api/plugins/scope-probe/probe?project_id={p2}"),
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let msg = body["error"].as_str().unwrap_or("").to_ascii_lowercase();
+    assert!(msg.contains("scoped") || msg.contains("project"), "{body}");
+
+    let (status, body) = json_req(
+        app.clone(),
+        "POST",
+        "/api/plugins/scope-probe/update",
+        Some(json!({ "card_id": card2 })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = json_req(
+        app,
+        "GET",
+        "/api/plugins/scope-probe/projects",
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids: Vec<i64> = body["projects"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|p| p["id"].as_i64())
+        .collect();
+    assert!(ids.contains(&p1), "{body}");
+    assert!(!ids.contains(&p2), "{body}");
+}
+
+#[tokio::test]
+async fn post_agents_rejects_empty_project_scope_array() {
+    let app = test_router(Db::open_in_memory().unwrap());
+    let (status, body) = json_req(
+        app,
+        "POST",
+        "/api/agents",
+        Some(json!({
+            "name": "EmptyScope",
+            "role": "member",
+            "project_ids": []
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let msg = body["error"].as_str().unwrap_or("").to_ascii_lowercase();
+    assert!(msg.contains("empty") || msg.contains("project"), "{body}");
+}
+
+#[test]
+fn bogus_xff_hop_falls_back_to_direct_bucket() {
+    std::env::set_var("EXISTAN_TRUST_PROXY", "1");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("garbage-bucket-1"),
+    );
+    assert_eq!(client_ip_from_headers(&headers), "direct");
+
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.50, garbage-bucket-1"),
+    );
+    // Rightmost is garbage — skip; take next valid IP.
+    assert_eq!(client_ip_from_headers(&headers), "203.0.113.50");
+    std::env::remove_var("EXISTAN_TRUST_PROXY");
+}
+
+#[tokio::test]
+async fn viewer_cannot_mutate_plugin_kv() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("kv-mut.lua"),
+        r#"
+existan.route({ method = "GET", path = "/set", min_role = "viewer" }, function(req)
+  existan.kv.set("k", "v")
+  return { status = 200, json = { ok = true } }
+end)
+"#,
+    )
+    .unwrap();
+
+    let db = Db::open_in_memory().unwrap();
+    db.setup_admin("admin@example.com", "Admin", "adminpass1234")
+        .unwrap();
+    let viewer = db
+        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass12", "viewer")
+        .unwrap();
+    let session = db.create_session(&viewer.id).unwrap();
+    let app = test_router_with_plugins_dir_auth(db, dir.path(), true);
+
+    let (status, body) = json_req_cookie(
+        app,
+        "GET",
+        "/api/plugins/kv-mut/set",
+        None,
+        &session,
+    )
+    .await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+        "expected denial, got {status} {body}"
+    );
+    let msg = body["error"].as_str().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        msg.contains("write") || msg.contains("member") || msg.contains("role"),
+        "{body}"
+    );
+}
+
+#[test]
+fn redact_urls_in_text_embedded_webhook_error() {
+    let raw = "error sending request for url (https://user:pass@hook.example.com/path?token=secret): connection refused";
+    let safe = redact_urls_in_text(raw);
+    assert!(!safe.contains("pass"), "{safe}");
+    assert!(!safe.contains("token=secret"), "{safe}");
+    assert!(safe.contains("hook.example.com"), "{safe}");
+    // Still covers whole-URL redact_url path used for delivery URL column.
+    let url = redact_url("https://user:pass@hook.example.com/path?token=secret");
+    assert!(!url.contains("token=secret"));
+    assert!(!url.contains("pass"));
 }

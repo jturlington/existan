@@ -248,6 +248,61 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
+/// Scan free-form error text and redact every embedded `http(s)://...` URL
+/// (userinfo + query + fragment stripped). Non-URL text is left intact.
+pub fn redact_urls_in_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let http = rest.find("http://");
+        let https = rest.find("https://");
+        let start = match (http, https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel) = start else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel]);
+        let url_start = i + rel;
+        // Consume until whitespace / common delimiters that terminate a URL in prose.
+        let mut end = url_start;
+        while end < bytes.len() {
+            let c = bytes[end] as char;
+            if c.is_whitespace()
+                || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';' | '}')
+            {
+                break;
+            }
+            end += 1;
+        }
+        // Trim a trailing punctuation character that is unlikely part of the URL.
+        while end > url_start {
+            let last = bytes[end - 1] as char;
+            if matches!(last, '.' | '!' | '?' | ':') {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let candidate = &text[url_start..end];
+        let redacted = redact_url(candidate);
+        if redacted == "[invalid-url]" {
+            // Keep original span if it wasn't a parseable URL.
+            out.push_str(candidate);
+        } else {
+            out.push_str(&redacted);
+        }
+        i = end;
+    }
+    out
+}
+
 pub fn redact_error_url(err: reqwest::Error) -> String {
     err.without_url().to_string()
 }
@@ -396,5 +451,16 @@ mod tests {
         let err = validate_webhook_url("http://example.com/hook").unwrap_err();
         assert!(err.to_lowercase().contains("http"));
         validate_webhook_url("https://example.com/hook").unwrap();
+    }
+
+    #[test]
+    fn redact_urls_in_text_strips_embedded_secrets() {
+        let raw = "error sending request for url (https://user:pass@hook.example.com/path?token=secret): connection refused";
+        let safe = redact_urls_in_text(raw);
+        assert!(!safe.contains("pass"), "{safe}");
+        assert!(!safe.contains("token=secret"), "{safe}");
+        assert!(!safe.contains("user:"), "{safe}");
+        assert!(safe.contains("hook.example.com"), "{safe}");
+        assert!(safe.contains("connection refused"), "{safe}");
     }
 }

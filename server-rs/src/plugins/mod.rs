@@ -78,6 +78,8 @@ thread_local! {
     static INVOCATION_ABORTED: Cell<bool> = const { Cell::new(false) };
     /// Caller's role for capping plugin_actor privilege (H11).
     static CALLER_ROLE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Caller's project allowlist (None = unrestricted). Propagated into plugin_actor.
+    static CALLER_PROJECT_SCOPE: RefCell<Option<Vec<i64>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn current_caller_role() -> String {
@@ -91,12 +93,35 @@ pub(crate) fn current_caller_role() -> String {
     })
 }
 
+pub(crate) fn current_caller_project_scope() -> Option<Vec<i64>> {
+    CALLER_PROJECT_SCOPE.with(|s| s.borrow().clone())
+}
+
 pub fn set_caller_role(role: &str) {
     CALLER_ROLE.with(|r| *r.borrow_mut() = role.to_string());
 }
 
 pub fn clear_caller_role() {
     CALLER_ROLE.with(|r| r.borrow_mut().clear());
+}
+
+pub fn set_caller_project_scope(scope: Option<Vec<i64>>) {
+    CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = scope);
+}
+
+pub fn clear_caller_project_scope() {
+    CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = None);
+}
+
+/// Bind role + project_scope for the duration of a plugin HTTP/MCP invocation.
+pub fn set_caller_context(actor: &RequestActor) {
+    set_caller_role(&actor.role);
+    set_caller_project_scope(actor.project_scope.clone());
+}
+
+pub fn clear_caller_context() {
+    clear_caller_role();
+    clear_caller_project_scope();
 }
 
 #[allow(dead_code)] // used by host callbacks / future abort propagation
@@ -432,7 +457,7 @@ impl PluginEngine {
         args: &Value,
         actor: &RequestActor,
     ) -> Result<Value, String> {
-        set_caller_role(&actor.role);
+        set_caller_context(actor);
         let ctx = json!({
             "actor": {
                 "id": actor.id,
@@ -444,7 +469,7 @@ impl PluginEngine {
         let out = with_ext_invocation_limits(|| {
             invoke_lua_handler_two_args(lua, handler, args, &ctx, plugin_id, "mcp_tool")
         });
-        clear_caller_role();
+        clear_caller_context();
         out
     }
 

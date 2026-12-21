@@ -4174,13 +4174,8 @@ impl Db {
         let id = Uuid::new_v4().to_string();
         let now = Self::now();
         let err = error.map(|e| {
-            let redacted = crate::http_security::redact_url(e);
-            // Prefer redacting URL-shaped errors; fall back to truncating raw text.
-            let safe = if redacted != "[invalid-url]" && e.contains("://") {
-                redacted
-            } else {
-                e.to_string()
-            };
+            // Redact every embedded http(s) URL (userinfo/query), not only whole-string URLs.
+            let safe = crate::http_security::redact_urls_in_text(e);
             if safe.len() > 500 {
                 safe[..500].to_string()
             } else {
@@ -4702,5 +4697,34 @@ mod tests {
             .unwrap();
         let err = db.resolve_agent_token(&token).unwrap_err();
         assert!(matches!(err, DbError::Unauthorized(_)), "{err:?}");
+    }
+
+    #[test]
+    fn webhook_delivery_error_redacts_embedded_urls() {
+        let db = Db::open_in_memory().unwrap();
+        let (agent, _, _) = db
+            .create_agent("HookBot", "member", None, None, None, None, None)
+            .unwrap();
+        let err = "error sending request for url (https://user:pass@hook.example.com/path?token=secret): connection refused";
+        let delivery = db
+            .record_webhook_delivery(
+                &agent.id,
+                "deliv-1",
+                "card.created",
+                "https://hook.example.com/path?token=secret",
+                None,
+                false,
+                1,
+                Some(err),
+                None,
+                None,
+            )
+            .unwrap();
+        let stored = delivery.error.as_deref().unwrap_or("");
+        assert!(!stored.contains("pass"), "{stored}");
+        assert!(!stored.contains("token=secret"), "{stored}");
+        assert!(!stored.contains("user:"), "{stored}");
+        assert!(stored.contains("hook.example.com"), "{stored}");
+        assert!(!delivery.url.contains("token=secret"), "{}", delivery.url);
     }
 }
