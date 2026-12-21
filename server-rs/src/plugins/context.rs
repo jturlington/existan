@@ -29,6 +29,8 @@ pub fn actor_context(db: &Db, actor: &RequestActor) -> Value {
         "name": actor.name,
         "role": actor.role,
         "is_agent": actor.is_agent(),
+        // Propagated so before_*/after_* hooks can rebind CALLER_PROJECT_SCOPE.
+        "project_scope": actor.project_scope,
     })
 }
 

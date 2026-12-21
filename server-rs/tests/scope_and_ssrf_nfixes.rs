@@ -634,3 +634,108 @@ fn redact_urls_in_text_embedded_webhook_error() {
     assert!(!url.contains("token=secret"));
     assert!(!url.contains("pass"));
 }
+
+#[tokio::test]
+async fn scoped_agent_hooks_cannot_cross_projects() {
+    let (db, p1, p2, card2, token) = seed_scoped_two_projects().await;
+    let cols1 = db.list_columns(p1).unwrap();
+    let todo1 = cols1
+        .iter()
+        .find(|c| c.stage_type == "backlog")
+        .unwrap()
+        .id
+        .clone();
+    let active1 = cols1
+        .iter()
+        .find(|c| c.stage_type == "active")
+        .unwrap()
+        .id
+        .clone();
+    let card1 = db
+        .create_card(&existan::models::CardWriteBody {
+            project_id: Some(p1),
+            title: Some("In-scope card".into()),
+            column_id: Some(todo1.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("scope-hooks.lua"),
+        format!(
+            r#"
+local OTHER_PROJECT = {p2}
+local OTHER_CARD = {card2}
+
+existan.on("before_card_move", function(ctx)
+  local ok = pcall(function()
+    return existan.cards.list(OTHER_PROJECT)
+  end)
+  if ok then
+    return false, "cross-project list succeeded (scope leak)"
+  end
+  return true
+end)
+
+existan.on("after_card_move", function(ctx)
+  local ok = pcall(function()
+    return existan.cards.update(OTHER_CARD, {{ title = "leaked-by-hook" }})
+  end)
+  existan.kv.set("cross_project_update", ok and "leaked" or "denied")
+end)
+
+existan.route({{ method = "GET", path = "/kv-check", min_role = "viewer" }}, function(req)
+  return {{ status = 200, body = {{ value = existan.kv.get("cross_project_update") }} }}
+end)
+"#
+        ),
+    )
+    .unwrap();
+
+    let app = test_router_with_plugins_dir_auth(db, dir.path(), false);
+
+    let (status, body) = json_req(
+        app.clone(),
+        "PATCH",
+        &format!("/api/cards/{}", card1.id),
+        Some(json!({ "column_id": active1, "via": "drag" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["card"]["column_id"], active1);
+
+    // Out-of-scope card must be untouched by the after_* hook.
+    let (status, body) = json_req(
+        app.clone(),
+        "GET",
+        &format!("/api/cards?project_id={p2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let titles: Vec<&str> = body["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    assert!(titles.iter().any(|t| *t == "Other card"), "{titles:?}");
+    assert!(
+        !titles.iter().any(|t| *t == "leaked-by-hook"),
+        "{titles:?}"
+    );
+
+    let (status, body) = json_req(
+        app,
+        "GET",
+        "/api/plugins/scope-hooks/kv-check",
+        None,
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["value"], "denied", "{body}");
+}

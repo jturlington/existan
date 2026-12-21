@@ -248,23 +248,46 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
+/// Find the next `http://` or `https://` scheme (ASCII case-insensitive).
+fn find_http_scheme(haystack: &str) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i + 7 <= n {
+        if bytes[i].eq_ignore_ascii_case(&b'h')
+            && bytes[i + 1].eq_ignore_ascii_case(&b't')
+            && bytes[i + 2].eq_ignore_ascii_case(&b't')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'p')
+        {
+            // http://
+            if bytes[i + 4] == b':' && bytes[i + 5] == b'/' && bytes[i + 6] == b'/' {
+                return Some(i);
+            }
+            // https://
+            if i + 8 <= n
+                && bytes[i + 4].eq_ignore_ascii_case(&b's')
+                && bytes[i + 5] == b':'
+                && bytes[i + 6] == b'/'
+                && bytes[i + 7] == b'/'
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Scan free-form error text and redact every embedded `http(s)://...` URL
-/// (userinfo + query + fragment stripped). Non-URL text is left intact.
+/// (scheme matched ASCII case-insensitively; userinfo + query + fragment stripped).
+/// Unparseable URL-shaped spans are replaced with `[redacted-url]` (never kept verbatim).
 pub fn redact_urls_in_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
         let rest = &text[i..];
-        let http = rest.find("http://");
-        let https = rest.find("https://");
-        let start = match (http, https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(rel) = start else {
+        let Some(rel) = find_http_scheme(rest) else {
             out.push_str(rest);
             break;
         };
@@ -291,10 +314,17 @@ pub fn redact_urls_in_text(text: &str) -> String {
             }
         }
         let candidate = &text[url_start..end];
-        let redacted = redact_url(candidate);
+        // Normalize scheme to lowercase so Url::parse accepts mixed-case schemes.
+        let normalized = if let Some(scheme_end) = candidate.find("://") {
+            let mut s = candidate[..scheme_end].to_ascii_lowercase();
+            s.push_str(&candidate[scheme_end..]);
+            s
+        } else {
+            candidate.to_string()
+        };
+        let redacted = redact_url(&normalized);
         if redacted == "[invalid-url]" {
-            // Keep original span if it wasn't a parseable URL.
-            out.push_str(candidate);
+            out.push_str("[redacted-url]");
         } else {
             out.push_str(&redacted);
         }
@@ -462,5 +492,24 @@ mod tests {
         assert!(!safe.contains("user:"), "{safe}");
         assert!(safe.contains("hook.example.com"), "{safe}");
         assert!(safe.contains("connection refused"), "{safe}");
+    }
+
+    #[test]
+    fn redact_urls_in_text_matches_scheme_case_insensitively() {
+        let raw = "fail HTTPS://user:pass@hook.example.com/path?token=1 boom";
+        let safe = redact_urls_in_text(raw);
+        assert!(!safe.contains("pass"), "{safe}");
+        assert!(!safe.contains("token=1"), "{safe}");
+        assert!(safe.to_ascii_lowercase().contains("hook.example.com"), "{safe}");
+    }
+
+    #[test]
+    fn redact_urls_in_text_replaces_unparseable_spans() {
+        // Scheme + junk that Url::parse rejects — must not keep secrets verbatim.
+        let raw = "bad http://user:secret@%zz  more";
+        let safe = redact_urls_in_text(raw);
+        assert!(!safe.contains("secret"), "{safe}");
+        assert!(safe.contains("[redacted-url]"), "{safe}");
+        assert!(safe.contains("more"), "{safe}");
     }
 }

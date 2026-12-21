@@ -124,6 +124,66 @@ pub fn clear_caller_context() {
     clear_caller_project_scope();
 }
 
+/// RAII binder for caller role + project_scope. Restores the previous values on drop
+/// so nested hook / HTTP / MCP invocations cannot leak context across calls.
+pub struct CallerContextGuard {
+    prev_role: String,
+    prev_scope: Option<Vec<i64>>,
+}
+
+impl CallerContextGuard {
+    pub fn bind(actor: &RequestActor) -> Self {
+        let prev_role = CALLER_ROLE.with(|r| r.borrow().clone());
+        let prev_scope = CALLER_PROJECT_SCOPE.with(|s| s.borrow().clone());
+        set_caller_context(actor);
+        Self {
+            prev_role,
+            prev_scope,
+        }
+    }
+}
+
+impl Drop for CallerContextGuard {
+    fn drop(&mut self) {
+        CALLER_ROLE.with(|r| *r.borrow_mut() = std::mem::take(&mut self.prev_role));
+        CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = self.prev_scope.take());
+    }
+}
+
+/// Rebuild a RequestActor from a before_*/after_* event context (includes project_scope).
+fn actor_from_event_ctx(ctx: &Value) -> RequestActor {
+    let a = ctx.get("actor").cloned().unwrap_or(Value::Null);
+    let is_agent = a.get("is_agent").and_then(|v| v.as_bool()).unwrap_or(false);
+    let project_scope = match a.get("project_scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(arr.iter().filter_map(|v| v.as_i64()).collect()),
+        _ => None,
+    };
+    RequestActor {
+        actor_type: if is_agent {
+            "agent".into()
+        } else {
+            "user".into()
+        },
+        id: a
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        name: a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        role: a
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("member")
+            .to_string(),
+        project_scope,
+    }
+}
+
 #[allow(dead_code)] // used by host callbacks / future abort propagation
 pub(crate) fn invocation_was_aborted() -> bool {
     INVOCATION_ABORTED.with(|c| c.get())
@@ -563,7 +623,10 @@ impl PluginEngine {
     }
 
     /// Run before_* gate handlers. First rejection short-circuits.
+    /// Binds the triggering actor's role + project_scope for the duration of the gates.
     pub fn run_gates(&self, event: &str, ctx: &Value) -> Result<(), PluginReject> {
+        let actor = actor_from_event_ctx(ctx);
+        let _guard = CallerContextGuard::bind(&actor);
         for plugin in &self.plugins {
             if plugin.load_error.is_some() {
                 continue;
@@ -592,7 +655,10 @@ impl PluginEngine {
     }
 
     /// Dispatch after_* handlers; errors are recorded and do not propagate.
+    /// Binds the triggering actor's role + project_scope for the duration of the hooks.
     pub fn dispatch_after(&mut self, event: &str, ctx: &Value) {
+        let actor = actor_from_event_ctx(ctx);
+        let _guard = CallerContextGuard::bind(&actor);
         let plugin_ids: Vec<String> = self
             .plugins
             .iter()
