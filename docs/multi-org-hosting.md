@@ -11,15 +11,15 @@ Run many isolated Existan workspaces on one Ubuntu/Debian box. Each org gets its
                        |
               [ Caddy :80/:443 ]
                        |
-        +--------------+---------------+
-        |              |               |
-   org network    org network     unix socket
-   (internal)     (internal)      provisioner
-        |              |
-   existan-acme   existan-beta
-   /data /plugins /data /plugins
-        \              /
-         \            /
+        +--------------+--------------+
+        |                             |
+   org network                   org network
+   (internal)                    (internal)
+        |                             |
+   existan-acme                  existan-beta
+   /data /plugins                /data /plugins
+        \                             /
+         \                           /
       host bind mounts under /srv/existan/orgs/
                    |
             Litestream + rclone  -->  Backblaze B2
@@ -33,7 +33,7 @@ Run many isolated Existan workspaces on one Ubuntu/Debian box. Each org gets its
 ## Prerequisites
 
 - Fresh Ubuntu 22.04+ / Debian 12+ server with a public IP
-- DNS wildcard: `*.boards.example.com` A/AAAA → the server (and `signup.` if you enable the provisioner)
+- DNS wildcard: `*.boards.example.com` A/AAAA → the server
 - Prefer a **wildcard DNS-01** certificate (Caddy / Let's Encrypt) for `*.boards.example.com` so each new org does not create a separate Certificate Transparency log entry that reveals the slug
 - Optional: Backblaze B2 bucket + application key (for continuous backups)
 
@@ -44,8 +44,7 @@ From a clone of this repo (as root):
 ```bash
 sudo FORCE_COLOR=1 ./deploy/multi-org/install.sh \
   --base-domain boards.example.com \
-  --acme-email ops@example.com \
-  --enable-provisioner
+  --acme-email ops@example.com
 ```
 
 Useful flags:
@@ -56,9 +55,8 @@ Useful flags:
 | `--runtime runsc` | Docker runtime (default `runsc`) |
 | `--image existan:latest` | Image name to build/use |
 | `--skip-docker` / `--skip-gvisor` / `--skip-caddy` / `--skip-litestream` / `--skip-image` | Skip pieces on an already-prepared host |
-| `--enable-provisioner` | Enable `existan-provisioner.service` |
 
-Signup security: with `--enable-provisioner` and no `PROVISIONER_INVITE_CODE`, the installer generates a random invite code into `/etc/existan-host/provisioner.env`. To deliberately run open signup set `PROVISIONER_ALLOW_OPEN=1` (rate-limited only; not recommended). The provisioner listens on the Unix socket `/run/existan-provisioner/provisioner.sock`, which is bind-mounted read-only into the Caddy container; the `signup.` Caddy site block is only written with `--enable-provisioner`.
+Org creation is **CLI-only and intentional**. After install, operators run `existan-org create <slug>` and hand the printed one-time setup token to the org admin. There is no self-serve signup UI.
 
 Supply chain: `runsc` is verified against `runsc.sha512` (fails closed if unavailable; pin with `EXISTAN_RUNSC_RELEASE=<release>`); Litestream is verified against the release `.sha256` asset or `EXISTAN_LITESTREAM_SHA256`. Pin the org image with `EXISTAN_IMAGE_DIGEST=sha256:<64 hex>` (written to `config.env`; applied by `create` and `upgrade-all`) and the Caddy image with `EXISTAN_CADDY_IMAGE`. The installer runs with `umask 077` and creates `/etc/existan-host` as `0700`.
 
@@ -69,8 +67,6 @@ export B2_BUCKET=existan-backups
 export B2_REGION=us-west-004
 export B2_KEY_ID=...
 export B2_APPLICATION_KEY=...
-export PROVISIONER_INVITE_CODE='...'
-export PROVISIONER_ADMIN_TOKEN='...'
 ```
 
 Host layout after install:
@@ -79,7 +75,6 @@ Host layout after install:
 | --- | --- |
 | `/etc/existan-host/config.env` | Non-secret host settings |
 | `/etc/existan-host/b2.env` | B2 keys (`600`) |
-| `/etc/existan-host/provisioner.env` | Invite/admin tokens (`600`) |
 | `/etc/existan-host/litestream.yml` | Generated replica list |
 | `/srv/existan/orgs/<slug>/{data,plugins}` | Per-org bind mounts (UID `10001`); only these two dirs are chowned |
 | `/srv/existan/orgs/<slug>/org.env` | Root-owned `0600`; only `EXISTAN_PLUGIN_HTTP_ALLOWLIST` is parsed (never sourced) |
@@ -116,7 +111,7 @@ Each `create`:
 5. Writes the Caddy route (flock + atomic move), runs `caddy validate`, then reloads Caddy; any failure is fatal
 6. Regenerates `litestream.yml` and **restarts** `litestream.service`, then asserts it is active
 
-`create` prints, on stdout only, `SETUP_TOKEN=<hex>`, `SETUP_URL=<url>` and finally the bare URL. The token is not written to logs; capture it from stdout. Open `https://<slug>.<BASE_DOMAIN>` and enter the token for Existan's one-time Admin Setup.
+`create` prints, on stdout only, `SETUP_TOKEN=<hex>`, `SETUP_URL=<url>` and finally the bare URL. The token is not written to logs; capture it from stdout and hand both the URL and token to the org admin. They open `https://<slug>.<BASE_DOMAIN>`, enter the setup token on Existan's Admin Setup screen (shown when `EXISTAN_SETUP_TOKEN` is set), and create the first admin account.
 
 Secrets safety: every `docker run` goes through one guard that refuses any argv containing `LITESTREAM_SECRET_ACCESS_KEY`, `B2_` or `AWS_` (or the B2 key value). B2 credentials are never exported into the CLI shell; they are loaded only into the Litestream/rclone child processes.
 
@@ -178,20 +173,6 @@ sudo existan-org restore acme-co --timestamp 2026-03-01T15:04:05Z
 
 This stops the container, restores into a root-owned temp dir under the org directory, `chown -h`s only the restored file, moves any local DB aside as `existan.db.pre-restore.<UTC>`, then atomically `mv -T`s the restored DB into place and starts the container. Restore refuses if the org dir, `data/`, `existan.db` or its `-wal`/`-shm` are symlinks. `litestream.service` is restarted (Litestream has no config reload) and checked with `systemctl is-active`.
 
-## Self-serve provisioner
-
-Optional UI + API on the Unix socket `/run/existan-provisioner/provisioner.sock`, proxied at `https://signup.<BASE_DOMAIN>`.
-
-```bash
-sudo systemctl enable --now existan-provisioner
-```
-
-- `GET /` — dark-default signup page with light-mode toggle (WCAG 2.1 AA)
-- `POST /api/orgs` — JSON `{ "slug", "invite_code"? }` → `{ "slug", "url", "status": "created" }`
-- `GET /api/health` — liveness
-
-Auth: invite code (`PROVISIONER_INVITE_CODE`) and/or `Authorization: Bearer <PROVISIONER_ADMIN_TOKEN>`. Per-IP rate limiting applies either way. Creation shells out to `existan-org create` with an argv list (`shell=False`).
-
 ## Security notes
 
 - Non-root image user UID `10001`; `--read-only` rootfs; writable only `/data`, `/plugins`, and `tmpfs /tmp`
@@ -226,4 +207,4 @@ docker run --rm --read-only \
 ./deploy/multi-org/tests/run_tests.sh
 ```
 
-Covers shell syntax (and shellcheck when installed), stubbed CLI flows, provisioner auth/rate-limit/subprocess safety, and `cargo test` in `server-rs/`.
+Covers shell syntax (and shellcheck when installed), stubbed CLI flows, and `cargo test` in `server-rs/`.

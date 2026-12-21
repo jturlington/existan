@@ -49,14 +49,6 @@ else
   FAILED=1
 fi
 
-log "$C_MAGENTA" "[STEP]" "provisioner Python tests"
-if python3 "$DIR/test_provisioner.py"; then
-  log "$C_GREEN" "[OK]  " "provisioner tests passed"
-else
-  log "$C_RED" "[ERR] " "provisioner tests failed"
-  FAILED=1
-fi
-
 log "$C_MAGENTA" "[STEP]" "web build (for embedded UI tests)"
 if (cd "$ROOT/web" && npm ci --silent && npm run build); then
   log "$C_GREEN" "[OK]  " "web/dist built"

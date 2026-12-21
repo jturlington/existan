@@ -14,8 +14,6 @@ SKIP_GVISOR=0
 SKIP_CADDY=0
 SKIP_LITESTREAM=0
 SKIP_IMAGE=0
-SKIP_PROVISIONER=0
-ENABLE_PROVISIONER=0
 EXISTAN_IMAGE_SRC="${EXISTAN_IMAGE:-existan:latest}"
 BASE_DOMAIN="${BASE_DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
@@ -35,24 +33,22 @@ Options:
   --acme-email <email>       Let's Encrypt / ACME contact email
   --image <name>             Docker image to build/use (default: existan:latest)
   --runtime <name>           Container runtime (default: runsc)
-  --enable-provisioner       Install & enable existan-provisioner.service
   --skip-docker              Assume Docker is already installed
   --skip-gvisor              Skip gVisor/runsc install
   --skip-caddy               Skip Caddy container setup
   --skip-litestream          Skip Litestream + rclone install
   --skip-image               Skip docker build of existan image
-  --skip-provisioner         Do not install provisioner unit
   --dry-run                  Print actions without changing the system
   -h, --help                 Show help
 
 Also honors env: BASE_DOMAIN, ACME_EMAIL, EXISTAN_IMAGE, EXISTAN_RUNTIME,
-B2_BUCKET, B2_REGION, B2_KEY_ID, B2_APPLICATION_KEY, PROVISIONER_INVITE_CODE,
-PROVISIONER_ADMIN_TOKEN, PROVISIONER_ALLOW_OPEN=1 (explicit open signup),
+B2_BUCKET, B2_REGION, B2_KEY_ID, B2_APPLICATION_KEY,
 EXISTAN_IMAGE_DIGEST (sha256:... pin), EXISTAN_RUNSC_RELEASE (default: latest),
 EXISTAN_LITESTREAM_SHA256 (fallback when no .sha256 asset), EXISTAN_CADDY_IMAGE.
 
-When PROVISIONER_INVITE_CODE is unset (and PROVISIONER_ALLOW_OPEN is not 1), a
-random invite code is generated into /etc/existan-host/provisioner.env.
+Org creation is intentional and CLI-only: after install, run
+  existan-org create <slug>
+and hand the printed SETUP_URL + one-time SETUP_TOKEN to the org admin.
 EOF
 }
 
@@ -87,13 +83,11 @@ while [ $# -gt 0 ]; do
     --acme-email) ACME_EMAIL="${2:-}"; shift ;;
     --image) EXISTAN_IMAGE_SRC="${2:-}"; shift ;;
     --runtime) EXISTAN_RUNTIME="${2:-}"; shift ;;
-    --enable-provisioner) ENABLE_PROVISIONER=1 ;;
     --skip-docker) SKIP_DOCKER=1 ;;
     --skip-gvisor) SKIP_GVISOR=1 ;;
     --skip-caddy) SKIP_CADDY=1 ;;
     --skip-litestream) SKIP_LITESTREAM=1 ;;
     --skip-image) SKIP_IMAGE=1 ;;
-    --skip-provisioner) SKIP_PROVISIONER=1 ;;
     --dry-run) DRY_RUN=1; FORCE_COLOR="${FORCE_COLOR:-1}"; existan_init_colors ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1" ;;
@@ -264,7 +258,7 @@ write_host_config() {
   run install -d -m 0755 /etc/caddy /etc/caddy/existan-orgs.d
   run install -d -m 0700 /var/lib/existan/caddy /var/lib/existan/caddy-config /var/lib/litestream
   if [ "$DRY_RUN" -eq 1 ]; then
-    log DEBUG "DRY-RUN: would write config.env / b2.env / provisioner.env"
+    log DEBUG "DRY-RUN: would write config.env / b2.env"
     return 0
   fi
   cat >/etc/existan-host/config.env <<EOF
@@ -304,33 +298,6 @@ EOF
   fi
   chmod 600 /etc/existan-host/b2.env
 
-  if [ ! -f /etc/existan-host/provisioner.env ]; then
-    local invite="${PROVISIONER_INVITE_CODE:-}" allow_open="${PROVISIONER_ALLOW_OPEN:-}"
-    if [ -z "$invite" ] && [ "$allow_open" != "1" ]; then
-      invite="$(existan_random_hex 16)"
-      log INFO "generated random signup invite code; read it from /etc/existan-host/provisioner.env (PROVISIONER_INVITE_CODE)"
-    fi
-    if [ "$allow_open" = "1" ]; then
-      log WARN "PROVISIONER_ALLOW_OPEN=1 - anyone who can reach signup can create orgs (rate-limited only)"
-    fi
-    cat >/etc/existan-host/provisioner.env <<EOF
-# Self-serve provisioner: Unix socket (proxied by the Caddy container)
-PROVISIONER_SOCKET=/run/existan-provisioner/provisioner.sock
-BASE_DOMAIN=${BASE_DOMAIN}
-PROVISIONER_INVITE_CODE=${invite}
-# Set PROVISIONER_ALLOW_OPEN=1 ONLY for deliberately open signup (no invite/admin token).
-PROVISIONER_ALLOW_OPEN=${allow_open}
-PROVISIONER_ADMIN_TOKEN=${PROVISIONER_ADMIN_TOKEN:-}
-PROVISIONER_RATE_LIMIT=5
-PROVISIONER_RATE_WINDOW_SEC=60
-EXISTAN_ORG_BIN=/usr/local/bin/existan-org
-FORCE_COLOR=1
-EOF
-  else
-    log INFO "keeping existing /etc/existan-host/provisioner.env"
-  fi
-  chmod 600 /etc/existan-host/provisioner.env
-
   # Initial empty litestream config
   EXISTAN_ORGS_ROOT=/srv/existan/orgs EXISTAN_LITESTREAM_CONFIG=/etc/existan-host/litestream.yml \
     existan_generate_litestream_yml /etc/existan-host/litestream.yml
@@ -342,29 +309,18 @@ install_cli_and_units() {
     log DEBUG "DRY-RUN: would install binaries to /usr/local/bin and units to /etc/systemd/system"
     return 0
   fi
-  install -d -m 0755 /usr/local/lib/existan /usr/local/share/existan/provisioner
+  install -d -m 0755 /usr/local/lib/existan
   install -m 0755 "${SCRIPT_DIR}/bin/existan-lib.sh" /usr/local/lib/existan/existan-lib.sh
   install -m 0755 "${SCRIPT_DIR}/bin/existan-org" /usr/local/bin/existan-org
   install -m 0755 "${SCRIPT_DIR}/bin/existan-backup-plugins" /usr/local/bin/existan-backup-plugins
-  cp -a "${SCRIPT_DIR}/provisioner/." /usr/local/share/existan/provisioner/
   install -m 0644 "${SCRIPT_DIR}/systemd/litestream.service" /etc/systemd/system/litestream.service
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-plugins-backup.service" /etc/systemd/system/existan-plugins-backup.service
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-plugins-backup.timer" /etc/systemd/system/existan-plugins-backup.timer
-  install -m 0644 "${SCRIPT_DIR}/systemd/existan-provisioner.service" /etc/systemd/system/existan-provisioner.service
   install -m 0644 "${SCRIPT_DIR}/systemd/existan-firewall.service" /etc/systemd/system/existan-firewall.service
-  install -d -m 0755 /etc/tmpfiles.d
-  printf 'd /run/existan-provisioner 0755 root root -\n' >/etc/tmpfiles.d/existan-provisioner.conf
-  systemd-tmpfiles --create /etc/tmpfiles.d/existan-provisioner.conf || true
   systemctl daemon-reload
   systemctl enable litestream.service || true
   systemctl enable existan-firewall.service || true
   systemctl enable --now existan-plugins-backup.timer || true
-  if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
-    systemctl enable --now existan-provisioner.service || true
-    log OK "provisioner enabled"
-  else
-    log INFO "provisioner unit installed but not started (pass --enable-provisioner)"
-  fi
   log OK "CLI + systemd units installed"
 }
 
@@ -377,16 +333,6 @@ write_caddyfile() {
   install -d -m 0755 /etc/caddy /etc/caddy/existan-orgs.d
   {
     printf '{\n\temail %s\n}\n\n' "${ACME_EMAIL}"
-    if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
-      cat <<SIGNUP
-# Self-serve signup via the provisioner Unix socket
-signup.${BASE_DOMAIN} {
-	encode gzip
-	reverse_proxy unix//run/existan-provisioner/provisioner.sock
-}
-
-SIGNUP
-    fi
     printf 'import /etc/caddy/existan-orgs.d/*.caddy\n'
   } >/etc/caddy/Caddyfile
   chmod 0644 /etc/caddy/Caddyfile
@@ -415,11 +361,6 @@ setup_caddy_container() {
     log INFO "existan-caddy already exists — restarting to pick up mounts"
     docker rm -f existan-caddy || true
   fi
-  local -a sock_mount=()
-  if [ "$ENABLE_PROVISIONER" -eq 1 ] && [ "$SKIP_PROVISIONER" -eq 0 ]; then
-    install -d -m 0755 /run/existan-provisioner
-    sock_mount=(-v /run/existan-provisioner:/run/existan-provisioner:ro)
-  fi
   docker run -d \
     --name existan-caddy \
     --restart unless-stopped \
@@ -435,7 +376,6 @@ setup_caddy_container() {
     -v /etc/caddy/existan-orgs.d:/etc/caddy/existan-orgs.d:ro \
     -v /var/lib/existan/caddy:/data \
     -v /var/lib/existan/caddy-config:/config \
-    "${sock_mount[@]}" \
     "${EXISTAN_CADDY_IMAGE:-caddy:2-alpine}"
   log OK "existan-caddy listening on :80/:443"
 }
@@ -526,10 +466,8 @@ main_install() {
   log OK "host ready for orgs"
   log INFO "DNS: create wildcard A/AAAA  *.${BASE_DOMAIN}  -> this server"
   log INFO "create an org:  existan-org create acme"
+  log INFO "hand off:       capture SETUP_URL + SETUP_TOKEN from create stdout for the org admin"
   log INFO "docs:           docs/multi-org-hosting.md"
-  if [ "$ENABLE_PROVISIONER" -eq 1 ]; then
-    log INFO "signup UI:      https://signup.${BASE_DOMAIN}"
-  fi
 }
 
 main_install

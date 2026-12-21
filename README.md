@@ -173,11 +173,11 @@ export EXISTAN_PLUGINS_DIR=./plugins/examples
 
 ## Multi-org Hosting
 
-Run many isolated workspaces on one Ubuntu/Debian server: hardened Docker + gVisor, Caddy HTTPS per `*.BASE_DOMAIN`, host-side Litestream/rclone to Backblaze B2, and an optional self-serve signup UI.
+Run many isolated workspaces on one Ubuntu/Debian server: hardened Docker + gVisor, Caddy HTTPS per `*.BASE_DOMAIN`, and host-side Litestream/rclone to Backblaze B2. Org creation is intentional and CLI-only.
 
 ```bash
 sudo ./deploy/multi-org/install.sh --base-domain boards.example.com --acme-email ops@example.com
-sudo existan-org create acme-co
+sudo existan-org create acme-co   # prints SETUP_URL + one-time SETUP_TOKEN
 ```
 
 Full guide: [`docs/multi-org-hosting.md`](docs/multi-org-hosting.md).
