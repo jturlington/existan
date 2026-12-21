@@ -244,6 +244,150 @@ async fn n2_scoped_agent_rejected_on_cross_project_mcp() {
 }
 
 #[tokio::test]
+async fn plugin_get_defaults_to_member_role() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("default-get.lua"),
+        r#"
+existan.route("GET", "/ping", function(req)
+  return { status = 200, body = { ok = true } }
+end)
+"#,
+    )
+    .unwrap();
+
+    let db = Db::open_in_memory().unwrap();
+    db.setup_admin("admin@example.com", "Admin", "adminpass1234")
+        .unwrap();
+    let viewer = db
+        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass12", "viewer")
+        .unwrap();
+    let member = db
+        .create_user_with_password("member@example.com", "Member", "memberpass12", "member")
+        .unwrap();
+    let admin = db
+        .create_user_with_password("admin2@example.com", "Admin2", "admin2pass123", "admin")
+        .unwrap();
+    let viewer_session = db.create_session(&viewer.id).unwrap();
+    let member_session = db.create_session(&member.id).unwrap();
+    let admin_session = db.create_session(&admin.id).unwrap();
+    let app = test_router_with_plugins_dir_auth(db, dir.path(), true);
+
+    let (status, body) = json_req_cookie(
+        app.clone(),
+        "GET",
+        "/api/plugins/default-get/ping",
+        None,
+        &viewer_session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = json_req_cookie(
+        app.clone(),
+        "GET",
+        "/api/plugins/default-get/ping",
+        None,
+        &member_session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+
+    let (status, body) = json_req_cookie(
+        app,
+        "GET",
+        "/api/plugins/default-get/ping",
+        None,
+        &admin_session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+}
+
+#[tokio::test]
+async fn plugin_get_viewer_opt_in_readonly_still_blocks_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("viewer-opt.lua"),
+        r#"
+existan.route({ method = "GET", path = "/report", min_role = "viewer" }, function(req)
+  local cards = existan.cards.list(1)
+  return { status = 200, body = { count = #cards } }
+end)
+
+existan.route({ method = "GET", path = "/mutate", min_role = "viewer" }, function(req)
+  local cards = existan.cards.list(1)
+  if #cards > 0 then
+    existan.cards.update(cards[1].id, { title = "viewer-mutated" })
+  end
+  return { status = 200, body = { ok = true } }
+end)
+"#,
+    )
+    .unwrap();
+
+    let db = Db::open_in_memory().unwrap();
+    db.setup_admin("admin@example.com", "Admin", "adminpass1234")
+        .unwrap();
+    let viewer = db
+        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass12", "viewer")
+        .unwrap();
+    let session = db.create_session(&viewer.id).unwrap();
+    let cols = db.list_columns(1).unwrap();
+    let _card = db
+        .create_card(&existan::models::CardWriteBody {
+            project_id: Some(1),
+            title: Some("Readonly title".into()),
+            column_id: Some(cols[0].id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let app = test_router_with_plugins_dir_auth(db, dir.path(), true);
+
+    let (status, body) = json_req_cookie(
+        app.clone(),
+        "GET",
+        "/api/plugins/viewer-opt/report",
+        None,
+        &session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["count"].as_u64().unwrap_or(0) >= 1, "{body}");
+
+    let (status, body) = json_req_cookie(
+        app.clone(),
+        "GET",
+        "/api/plugins/viewer-opt/mutate",
+        None,
+        &session,
+    )
+    .await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+        "expected denial, got {status} {body}"
+    );
+    let msg = body["error"].as_str().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        msg.contains("write") || msg.contains("member") || msg.contains("role"),
+        "{body}"
+    );
+
+    let (status, body) = json_req_cookie(app, "GET", "/api/cards?project_id=1", None, &session).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let titles: Vec<&str> = body["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    assert!(titles.iter().any(|t| *t == "Readonly title"), "{titles:?}");
+    assert!(!titles.iter().any(|t| *t == "viewer-mutated"), "{titles:?}");
+}
+
+#[tokio::test]
 async fn n3_viewer_cannot_mutate_via_get_plugin_route() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("mut-get.lua");

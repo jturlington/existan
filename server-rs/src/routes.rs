@@ -863,14 +863,9 @@ fn dispatch_plugin_http(
     };
 
     let (handler, lua, min_role) = found;
-    // H11: non-GET/HEAD require write by default; honor optional min_role.
-    let required = min_role.unwrap_or_else(|| {
-        if matches!(*method, Method::GET | Method::HEAD) {
-            "viewer".into()
-        } else {
-            "member".into()
-        }
-    });
+    // Plugin HTTP routes (including GET/HEAD) default to member. Viewers may only
+    // hit a route when it explicitly opts in with min_role = "viewer".
+    let required = min_role.unwrap_or_else(|| "member".into());
     if role_rank(&actor.role) < role_rank(&required) {
         return Err(ApiError(DbError::Forbidden(format!(
             "Plugin route requires role '{required}' or higher."

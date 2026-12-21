@@ -160,9 +160,15 @@ existan.route("GET", "/summary", function(req)
   return { status = 200, body = { hello = true } }
   -- or return a table/string (defaults to 200)
 end)
+
+-- Opt a read-only route in for viewers (default min_role is "member" for all methods,
+-- including GET/HEAD). Board mutations still require member/admin even when opted in.
+existan.route({ method = "GET", path = "/report", min_role = "viewer" }, function(req)
+  return { status = 200, body = { ok = true } }
+end)
 ```
 
-Methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`.
+Methods: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`. Default `min_role` is **`member`** for every method; set `min_role = "viewer"` only for explicitly read-only surfaces. MCP tools likewise default to `member` unless they set `min_role`.
 
 ## Outbound HTTP — `existan.http.request(opts)`
 
