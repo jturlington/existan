@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly timer for Existan plugins B2 backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

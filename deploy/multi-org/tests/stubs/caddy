@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LOG="${STUB_LOG:-/tmp/existan-stub-docker.log}"
+printf 'CADDY' >>"$LOG"
+printf '\t%s' "$@" >>"$LOG"
+printf '\n' >>"$LOG"
+exit 0

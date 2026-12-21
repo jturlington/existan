@@ -1,5 +1,6 @@
 # Multi-stage build: SolidJS UI + Rust server with embedded assets.
-# Result: a single /usr/local/bin/existan binary.
+# Result: a single /usr/local/bin/existan binary, suitable for --read-only rootfs
+# with writable mounts at /data and /plugins.
 
 # --- Stage 1: build web/dist ---
 FROM node:22-alpine AS web
@@ -20,27 +21,28 @@ COPY server-rs/ ./server-rs/
 COPY --from=web /src/web/dist ./web/dist
 
 WORKDIR /src/server-rs
-RUN cargo build --release \
+RUN cargo build --release --locked \
   && strip target/release/existan
 
-# --- Stage 3: runtime ---
+# --- Stage 3: minimal non-root runtime ---
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --system --uid 10001 --home /data --shell /usr/sbin/nologin existan \
-  && mkdir -p /data \
-  && chown existan:existan /data
+  && mkdir -p /data /plugins \
+  && chown existan:existan /data /plugins
 
 COPY --from=builder /src/server-rs/target/release/existan /usr/local/bin/existan
 
 ENV EXISTAN_HOST=0.0.0.0 \
     EXISTAN_PORT=8765 \
     EXISTAN_DB_PATH=/data/existan.db \
+    EXISTAN_PLUGINS_DIR=/plugins \
     EXISTAN_AUTH=1
 
 EXPOSE 8765
-VOLUME ["/data"]
+VOLUME ["/data", "/plugins"]
 USER existan
 WORKDIR /data
 

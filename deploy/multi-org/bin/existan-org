@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# existan-org — manage isolated Existan org containers on a single host.
+# Pure ASCII. Honors NO_COLOR / FORCE_COLOR.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Prefer installed lib, then sibling lib (repo /usr/local/lib).
+if [ -f /usr/local/lib/existan/existan-lib.sh ]; then
+  # shellcheck disable=SC1091
+  . /usr/local/lib/existan/existan-lib.sh
+elif [ -f "${SCRIPT_DIR}/existan-lib.sh" ]; then
+  # shellcheck disable=SC1091
+  . "${SCRIPT_DIR}/existan-lib.sh"
+else
+  echo "FATAL: existan-lib.sh not found" >&2
+  exit 1
+fi
+
+existan_load_host_config
+
+usage() {
+  cat <<'EOF'
+Usage: existan-org <command> [args]
+
+Commands:
+  create <slug>                 Create directories, network, container, Caddy route
+  list                          List orgs and container status
+  status <slug>                 Show detailed status for one org
+  stop <slug>                   Stop the org container
+  start <slug>                  Start the org container
+  remove <slug> [--purge-data]  Remove container/network/route (optionally data)
+  logs <slug>                   Tail container logs
+  restore <slug> [--timestamp <ISO8601>]
+                                Restore SQLite from Litestream (B2)
+  upgrade-all                   Pull/rebuild image and recreate all org containers
+  help                          Show this help
+
+Environment (from /etc/existan-host/config.env):
+  BASE_DOMAIN, EXISTAN_IMAGE, EXISTAN_RUNTIME, EXISTAN_ORGS_ROOT, ...
+EOF
+}
+
+cmd_create() {
+  local slug="${1:-}"
+  existan_validate_slug "$slug"
+  local org_dir data_dir plugins_dir name net
+  org_dir="$(existan_org_dir "$slug")"
+  data_dir="$(existan_org_data "$slug")"
+  plugins_dir="$(existan_org_plugins "$slug")"
+  name="$(existan_container_name "$slug")"
+  net="$(existan_network_name "$slug")"
+
+  if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+    die "container ${name} already exists — use start/status or remove first"
+  fi
+
+  log STEP "creating org ${C_BOLD}${slug}${C_RESET}"
+  existan_verify_runtime
+
+  mkdir -p "$data_dir" "$plugins_dir"
+  if ! chown -R "${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID}" "$org_dir" 2>/dev/null; then
+    log WARN "could not chown ${org_dir} to ${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID} (need root on a real host)"
+  fi
+  chmod 750 "$org_dir" "$data_dir" "$plugins_dir" || true
+  if [ ! -f "$(existan_org_env "$slug")" ]; then
+    cat >"$(existan_org_env "$slug")" <<'EOF'
+# Per-org overrides (optional).
+# EXISTAN_PLUGIN_HTTP_ALLOWLIST=hooks.slack.com,api.github.com
+EOF
+    chmod 640 "$(existan_org_env "$slug")"
+  fi
+  log OK "directories ready under ${org_dir}"
+
+  existan_ensure_org_network "$slug"
+
+  log STEP "starting container ${name}"
+  # Assemble docker run args without shell injection.
+  local -a run_args=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    run_args+=("$line")
+  done < <(existan_org_run_args "$slug")
+
+  # Safety: refuse if any B2 secret env would be injected (defense in depth).
+  local a
+  for a in "${run_args[@]}"; do
+    case "$a" in
+      *B2_KEY*|*B2_APPLICATION*|*AWS_SECRET*|*AWS_ACCESS*)
+        die "refusing to pass backup credentials into org container"
+        ;;
+    esac
+  done
+
+  existan_cmd_docker run -d "${run_args[@]}" "$EXISTAN_IMAGE"
+  log OK "container ${name} running on network ${net}"
+
+  existan_write_caddy_route "$slug"
+  existan_reload_caddy
+
+  existan_generate_litestream_yml
+  existan_reload_litestream
+
+  local url
+  url="$(existan_org_url "$slug")"
+  log OK "org ${slug} created — open ${C_BCYAN}${url}${C_RESET} for Admin Setup"
+  printf '%s\n' "$url"
+}
+
+cmd_list() {
+  log STEP "listing orgs under ${EXISTAN_ORGS_ROOT}"
+  if [ ! -d "$EXISTAN_ORGS_ROOT" ]; then
+    log WARN "no orgs root at ${EXISTAN_ORGS_ROOT}"
+    return 0
+  fi
+  local slug name status
+  printf '%-24s %-28s %-12s %s\n' "SLUG" "CONTAINER" "STATUS" "URL"
+  for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
+    [ -d "$slug_dir" ] || continue
+    slug="$(basename "$slug_dir")"
+    existan_slug_ok "$slug" || continue
+    name="$(existan_container_name "$slug")"
+    if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+      status="$(existan_cmd_docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo unknown)"
+    else
+      status="absent"
+    fi
+    printf '%-24s %-28s %-12s %s\n' "$slug" "$name" "$status" "$(existan_org_url "$slug")"
+  done
+}
+
+cmd_status() {
+  local slug="${1:-}"
+  existan_validate_slug "$slug"
+  local name net data_dir
+  name="$(existan_container_name "$slug")"
+  net="$(existan_network_name "$slug")"
+  data_dir="$(existan_org_data "$slug")"
+
+  echo "slug:      ${slug}"
+  echo "url:       $(existan_org_url "$slug")"
+  echo "data:      ${data_dir}"
+  echo "network:   ${net}"
+  echo "container: ${name}"
+  echo "runtime:   ${EXISTAN_RUNTIME}"
+  echo "image:     ${EXISTAN_IMAGE}"
+  if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+    existan_cmd_docker inspect -f 'status:    {{.State.Status}}
+started:   {{.State.StartedAt}}
+health:    {{if .State.Health}}{{.State.Health.Status}}{{else}}n/a{{end}}
+runtime:   {{.HostConfig.Runtime}}
+readonly:  {{.HostConfig.ReadonlyRootfs}}
+memory:    {{.HostConfig.Memory}}
+pids:      {{.HostConfig.PidsLimit}}
+' "$name"
+  else
+    echo "status:    absent"
+  fi
+  if [ -f "$(existan_caddy_file "$slug")" ]; then
+    echo "caddy:     $(existan_caddy_file "$slug")"
+  else
+    echo "caddy:     (no route file)"
+  fi
+}
+
+cmd_stop() {
+  local slug="${1:-}"
+  existan_validate_slug "$slug"
+  local name
+  name="$(existan_container_name "$slug")"
+  log STEP "stopping ${name}"
+  existan_cmd_docker stop "$name"
+  log OK "stopped ${name}"
+}
+
+cmd_start() {
+  local slug="${1:-}"
+  existan_validate_slug "$slug"
+  local name
+  name="$(existan_container_name "$slug")"
+  log STEP "starting ${name}"
+  existan_cmd_docker start "$name"
+  log OK "started ${name}"
+}
+
+cmd_remove() {
+  local slug="" purge=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --purge-data) purge=1 ;;
+      -*) die "unknown option: $1" ;;
+      *) slug="$1" ;;
+    esac
+    shift
+  done
+  existan_validate_slug "$slug"
+  local name net
+  name="$(existan_container_name "$slug")"
+  net="$(existan_network_name "$slug")"
+
+  log STEP "removing org ${slug}"
+  if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+    existan_cmd_docker rm -f "$name" || true
+    log OK "removed container ${name}"
+  fi
+
+  if existan_cmd_docker network inspect "$net" >/dev/null 2>&1; then
+    # Disconnect Caddy first so the network can be deleted.
+    if existan_cmd_docker inspect "$EXISTAN_CADDY_CONTAINER" >/dev/null 2>&1; then
+      existan_cmd_docker network disconnect "$net" "$EXISTAN_CADDY_CONTAINER" 2>/dev/null || true
+    fi
+    existan_cmd_docker network rm "$net" || log WARN "could not remove network ${net}"
+    log OK "removed network ${net}"
+  fi
+
+  existan_remove_caddy_route "$slug"
+  existan_reload_caddy
+
+  if [ "$purge" -eq 1 ]; then
+    local org_dir
+    org_dir="$(existan_org_dir "$slug")"
+    log WARN "purging data at ${org_dir}"
+    rm -rf "$org_dir"
+  else
+    log INFO "data retained at $(existan_org_dir "$slug") (pass --purge-data to delete)"
+  fi
+
+  existan_generate_litestream_yml
+  existan_reload_litestream
+  log OK "org ${slug} removed"
+}
+
+cmd_logs() {
+  local slug="${1:-}"
+  existan_validate_slug "$slug"
+  existan_cmd_docker logs -f --tail 200 "$(existan_container_name "$slug")"
+}
+
+cmd_restore() {
+  local slug="" timestamp=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --timestamp)
+        shift
+        timestamp="${1:-}"
+        [ -n "$timestamp" ] || die "--timestamp requires an ISO8601 value"
+        ;;
+      -*) die "unknown option: $1" ;;
+      *) slug="$1" ;;
+    esac
+    shift
+  done
+  existan_validate_slug "$slug"
+
+  local name data_dir db safety
+  name="$(existan_container_name "$slug")"
+  data_dir="$(existan_org_data "$slug")"
+  db="${data_dir}/existan.db"
+  mkdir -p "$data_dir"
+
+  log STEP "restoring ${slug} from Litestream"
+  if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+    local st
+    st="$(existan_cmd_docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || true)"
+    if [ "$st" = "running" ]; then
+      log STEP "stopping ${name}"
+      existan_cmd_docker stop "$name"
+    fi
+  fi
+
+  if [ -f "$db" ] || [ -f "${db}-wal" ] || [ -f "${db}-shm" ]; then
+    safety="${db}.pre-restore.$(date -u +%Y%m%dT%H%M%SZ)"
+    log WARN "moving current DB aside -> ${safety}"
+    mv -f "$db" "$safety" 2>/dev/null || true
+    mv -f "${db}-wal" "${safety}-wal" 2>/dev/null || true
+    mv -f "${db}-shm" "${safety}-shm" 2>/dev/null || true
+  fi
+
+  existan_generate_litestream_yml
+  local -a restore_args=(restore -y -config "$EXISTAN_LITESTREAM_CONFIG" -o "$db")
+  if [ -n "$timestamp" ]; then
+    restore_args+=(-timestamp "$timestamp")
+  fi
+  restore_args+=("$db")
+
+  log STEP "litestream restore -> ${db}"
+  # Litestream wants the replica path; using -config with -o and the db path.
+  if ! existan_cmd_litestream "${restore_args[@]}"; then
+    # Alternate invocation used by some litestream versions:
+    # litestream restore -config ... [-timestamp ...] <db-path>
+    local -a alt=(restore -config "$EXISTAN_LITESTREAM_CONFIG")
+    if [ -n "$timestamp" ]; then
+      alt+=(-timestamp "$timestamp")
+    fi
+    alt+=(-o "$db" "$db")
+    existan_cmd_litestream "${alt[@]}"
+  fi
+
+  chown "${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID}" "$db" "${db}-wal" "${db}-shm" 2>/dev/null || \
+    chown "${EXISTAN_CONTAINER_UID}:${EXISTAN_CONTAINER_GID}" "$db" 2>/dev/null || true
+
+  if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+    log STEP "starting ${name}"
+    existan_cmd_docker start "$name"
+  else
+    log WARN "container ${name} absent — run: existan-org create ${slug}"
+  fi
+  log OK "restore complete for ${slug}"
+}
+
+cmd_upgrade_all() {
+  log STEP "upgrading all orgs to ${EXISTAN_IMAGE}"
+  existan_verify_runtime
+  if [ ! -d "$EXISTAN_ORGS_ROOT" ]; then
+    log WARN "no orgs to upgrade"
+    return 0
+  fi
+  local slug name
+  for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
+    [ -d "$slug_dir" ] || continue
+    slug="$(basename "$slug_dir")"
+    existan_slug_ok "$slug" || continue
+    name="$(existan_container_name "$slug")"
+    log STEP "recreating ${name}"
+    if existan_cmd_docker inspect "$name" >/dev/null 2>&1; then
+      existan_cmd_docker rm -f "$name" || true
+    fi
+    existan_ensure_org_network "$slug"
+    local -a run_args=()
+    local line
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      run_args+=("$line")
+    done < <(existan_org_run_args "$slug")
+    existan_cmd_docker run -d "${run_args[@]}" "$EXISTAN_IMAGE"
+    existan_write_caddy_route "$slug"
+    log OK "upgraded ${slug}"
+  done
+  existan_reload_caddy
+  existan_generate_litestream_yml
+  existan_reload_litestream
+  log OK "upgrade-all finished"
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    create) cmd_create "$@" ;;
+    list) cmd_list "$@" ;;
+    status) cmd_status "$@" ;;
+    stop) cmd_stop "$@" ;;
+    start) cmd_start "$@" ;;
+    remove) cmd_remove "$@" ;;
+    logs) cmd_logs "$@" ;;
+    restore) cmd_restore "$@" ;;
+    upgrade-all) cmd_upgrade_all "$@" ;;
+    help|-h|--help) usage ;;
+    *)
+      usage
+      die "unknown command: ${cmd}"
+      ;;
+  esac
+}
+
+main "$@"

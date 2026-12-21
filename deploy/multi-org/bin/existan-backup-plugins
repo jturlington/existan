@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Nightly sync of /srv/existan/orgs/*/plugins/ to Backblaze B2 via rclone.
+# Pure ASCII. Honors NO_COLOR / FORCE_COLOR.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f /usr/local/lib/existan/existan-lib.sh ]; then
+  # shellcheck disable=SC1091
+  . /usr/local/lib/existan/existan-lib.sh
+elif [ -f "${SCRIPT_DIR}/existan-lib.sh" ]; then
+  # shellcheck disable=SC1091
+  . "${SCRIPT_DIR}/existan-lib.sh"
+else
+  echo "FATAL: existan-lib.sh not found" >&2
+  exit 1
+fi
+
+existan_load_host_config
+
+REMOTE_NAME="${EXISTAN_RCLONE_REMOTE:-b2existan}"
+BUCKET="${B2_BUCKET:-}"
+
+if [ -z "$BUCKET" ]; then
+  die "B2_BUCKET is not set (check ${EXISTAN_B2_ENV})"
+fi
+
+if [ ! -d "$EXISTAN_ORGS_ROOT" ]; then
+  log WARN "no orgs root at ${EXISTAN_ORGS_ROOT}; nothing to sync"
+  exit 0
+fi
+
+log STEP "syncing org plugins -> ${REMOTE_NAME}:${BUCKET}/orgs/*/plugins/"
+
+synced=0
+for slug_dir in "$EXISTAN_ORGS_ROOT"/*; do
+  [ -d "$slug_dir" ] || continue
+  slug="$(basename "$slug_dir")"
+  existan_slug_ok "$slug" || continue
+  plugins="${slug_dir}/plugins"
+  if [ ! -d "$plugins" ]; then
+    continue
+  fi
+  dest="${REMOTE_NAME}:${BUCKET}/orgs/${slug}/plugins"
+  log INFO "rclone sync ${plugins}/ -> ${dest}"
+  existan_cmd_rclone sync "$plugins/" "$dest" \
+    --fast-list \
+    --transfers 4 \
+    --checkers 8 \
+    --log-level INFO
+  synced=$((synced + 1))
+done
+
+log OK "plugins backup finished (${synced} org(s))"

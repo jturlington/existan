@@ -1,0 +1,23 @@
+[Unit]
+Description=Litestream continuous SQLite replication for Existan orgs
+Documentation=https://litestream.io/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/existan-host/config.env
+EnvironmentFile=-/etc/existan-host/b2.env
+ExecStart=/usr/local/bin/litestream replicate -config /etc/existan-host/litestream.yml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Host-side only — never run inside tenant containers.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/existan/orgs /etc/existan-host /var/lib/litestream
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

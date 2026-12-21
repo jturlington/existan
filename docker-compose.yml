@@ -6,10 +6,12 @@ services:
       - "8765:8765"
     volumes:
       - existan_data:/data
+      - existan_plugins:/plugins
     environment:
       EXISTAN_HOST: "0.0.0.0"
       EXISTAN_PORT: "8765"
       EXISTAN_DB_PATH: "/data/existan.db"
+      EXISTAN_PLUGINS_DIR: "/plugins"
       EXISTAN_AUTH: "1"
       # Set to 1 when terminating TLS at a reverse proxy:
       # EXISTAN_COOKIE_SECURE: "1"
@@ -23,3 +25,4 @@ services:
 
 volumes:
   existan_data:
+  existan_plugins:

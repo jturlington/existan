@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LOG="${STUB_LOG:-/tmp/existan-stub-docker.log}"
+printf 'SYSTEMCTL' >>"$LOG"
+printf '\t%s' "$@" >>"$LOG"
+printf '\n' >>"$LOG"
+# is-active --quiet litestream.service -> pretend inactive unless marked
+if [ "${1:-}" = "is-active" ]; then
+  exit 1
+fi
+exit 0
