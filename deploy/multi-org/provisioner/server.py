@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Existan self-serve org provisioner — stdlib only.
 
-Binds to 127.0.0.1:8890 by default. Proxied by Caddy at signup.<BASE_DOMAIN>.
+Binds to the Unix socket PROVISIONER_SOCKET when set (preferred), otherwise
+127.0.0.1:8890. Proxied by Caddy at signup.<BASE_DOMAIN>.
 Honors NO_COLOR / FORCE_COLOR for colorful console logging.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -17,7 +22,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Deque, Dict, Optional, Tuple
-from urllib.parse import parse_qs
+from socketserver import UnixStreamServer
 
 # ---------------------------------------------------------------------------
 # Color logging
@@ -93,10 +98,19 @@ BIND = os.environ.get("PROVISIONER_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PROVISIONER_PORT", "8890"))
 INVITE_CODE = os.environ.get("PROVISIONER_INVITE_CODE", "")
 ADMIN_TOKEN = os.environ.get("PROVISIONER_ADMIN_TOKEN", "")
+ALLOW_OPEN = os.environ.get("PROVISIONER_ALLOW_OPEN", "") == "1"
+SOCKET_PATH = os.environ.get("PROVISIONER_SOCKET", "")
+TRUST_PROXY = os.environ.get("PROVISIONER_TRUST_PROXY", "") == "1"
+MAX_BODY = 65536
+REQUEST_TIMEOUT = int(os.environ.get("PROVISIONER_REQUEST_TIMEOUT_SEC", "15"))
+MAX_CONCURRENT_CREATES = max(1, int(os.environ.get("PROVISIONER_MAX_CONCURRENT_CREATES", "2")))
+MAX_ORGS = int(os.environ.get("PROVISIONER_MAX_ORGS", "100"))
+ORGS_ROOT = os.environ.get("EXISTAN_ORGS_ROOT", "/srv/existan/orgs")
 RATE_LIMIT = int(os.environ.get("PROVISIONER_RATE_LIMIT", "5"))
 RATE_WINDOW = int(os.environ.get("PROVISIONER_RATE_WINDOW_SEC", "60"))
 EXISTAN_ORG_BIN = os.environ.get("EXISTAN_ORG_BIN", "/usr/local/bin/existan-org")
 HERE = Path(__file__).resolve().parent
+_create_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CREATES)
 
 
 def validate_slug(slug: str) -> Optional[str]:
@@ -117,10 +131,24 @@ _rate_lock = threading.Lock()
 _rate_hits: Dict[str, Deque[float]] = defaultdict(deque)
 
 
+def rate_bucket(ip: str) -> str:
+    """Bucket IPv6 addresses by /64; IPv4 stays per-address."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
+
+
 def rate_limited(ip: str) -> bool:
     now = time.time()
+    key = rate_bucket(ip)
     with _rate_lock:
-        q = _rate_hits[ip]
+        q = _rate_hits[key]
         while q and now - q[0] > RATE_WINDOW:
             q.popleft()
         if len(q) >= RATE_LIMIT:
@@ -129,26 +157,47 @@ def rate_limited(ip: str) -> bool:
         return False
 
 
+def count_orgs() -> int:
+    try:
+        return sum(
+            1
+            for e in os.scandir(ORGS_ROOT)
+            if e.is_dir(follow_symlinks=False) and not e.name.startswith(".")
+        )
+    except OSError:
+        return 0
+
+
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
 
+def secret_equal(a: str, b: str) -> bool:
+    """Constant-time compare over SHA-256 digests (equal length, no length leak)."""
+    da = hashlib.sha256(a.encode("utf-8")).digest()
+    db = hashlib.sha256(b.encode("utf-8")).digest()
+    return hmac.compare_digest(da, db)
+
+
 def check_auth(headers, body_invite: str) -> Tuple[bool, str]:
-    """Return (ok, error_message). Admin bearer OR invite code when configured."""
-    auth = headers.get("Authorization", "")
-    if ADMIN_TOKEN and auth.startswith("Bearer "):
-        token = auth[7:].strip()
-        if token and token == ADMIN_TOKEN:
+    """Return (ok, error_message). Fails closed unless explicitly opened."""
+    auth = headers.get("Authorization", "") or ""
+    bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+
+    if ADMIN_TOKEN and bearer and secret_equal(bearer, ADMIN_TOKEN):
+        return True, ""
+    if INVITE_CODE and body_invite and secret_equal(body_invite, INVITE_CODE):
+        return True, ""
+
+    if not INVITE_CODE and not ADMIN_TOKEN:
+        if ALLOW_OPEN:
             return True, ""
+        return False, "provisioner not configured: set an invite code or admin token"
+    if bearer and ADMIN_TOKEN:
         return False, "invalid admin token"
-
     if INVITE_CODE:
-        if body_invite and body_invite == INVITE_CODE:
-            return True, ""
         return False, "invite code required"
-
-    # No invite and no admin token configured: open (still rate-limited).
-    return True, ""
+    return False, "admin token required"
 
 
 # ---------------------------------------------------------------------------
@@ -177,8 +226,23 @@ def create_org(slug: str) -> Tuple[int, str, str]:
     if proc.returncode == 0:
         log("OK", f"created org {slug}")
     else:
-        log("ERR", f"create failed rc={proc.returncode}: {stderr or stdout}")
+        log("ERR", f"create failed rc={proc.returncode}: {_redact(stderr or stdout)}")
     return proc.returncode, stdout, stderr
+
+
+def _redact(text: str) -> str:
+    return "\n".join(
+        "SETUP_TOKEN=[redacted]" if ln.strip().startswith("SETUP_TOKEN=") else ln
+        for ln in text.splitlines()
+    )
+
+
+def parse_setup_token(stdout: str) -> str:
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("SETUP_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -477,23 +541,56 @@ def render_index() -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "existan-provisioner/1.0"
+    timeout = REQUEST_TIMEOUT
 
     def log_message(self, fmt: str, *args) -> None:
         log("HTTP", "%s - %s" % (self.address_string(), fmt % args))
 
+    def address_string(self) -> str:
+        return self._peer() or "unix"
+
+    def _peer(self) -> str:
+        ca = self.client_address
+        return ca[0] if isinstance(ca, tuple) and ca else ""
+
+    def _trusted_proxy(self) -> bool:
+        peer = self._peer()
+        if not peer:  # Unix domain socket peer
+            return True
+        return TRUST_PROXY and peer == "127.0.0.1"
+
     def _client_ip(self) -> str:
-        # Prefer left-most X-Forwarded-For when behind Caddy on localhost.
+        peer = self._peer() or "unix"
+        if not self._trusted_proxy():
+            return peer
         xff = self.headers.get("X-Forwarded-For", "")
-        if xff:
-            return xff.split(",")[0].strip() or self.client_address[0]
-        return self.client_address[0]
+        if not xff:
+            return peer
+        # Walk right to left; skip our own proxy hops, take first real client.
+        for hop in reversed([h.strip() for h in xff.split(",")]):
+            try:
+                addr = ipaddress.ip_address(hop)
+            except ValueError:
+                return peer
+            if addr.is_loopback:
+                continue
+            return str(addr)
+        return peer
 
     def _send(self, code: int, body: bytes, content_type: str) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "connect-src 'self'; img-src 'self' data:; base-uri 'none'; "
+            "form-action 'self'; frame-ancestors 'none'",
+        )
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
         self.end_headers()
         self.wfile.write(body)
 
@@ -511,38 +608,65 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found"})
 
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True  # non-browser client
+        allowed = {f"https://signup.{BASE_DOMAIN}", f"https://{BASE_DOMAIN}"}
+        return origin.strip().lower() in allowed
+
+    def _read_length(self) -> Optional[int]:
+        raw = (self.headers.get("Content-Length") or "").strip()
+        if raw == "":
+            return 0
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 9:
+            return None
+        return int(raw)
+
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path != "/api/orgs":
             self._json(404, {"error": "not found"})
             return
 
+        if not self._origin_ok():
+            self._json(403, {"error": "origin not allowed"})
+            return
+
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._json(415, {"error": "Content-Type must be application/json"})
+            return
+
+        length = self._read_length()
+        if length is None:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
+        if length > MAX_BODY:
+            self._json(413, {"error": "payload too large"})
+            return
+
         ip = self._client_ip()
         if rate_limited(ip):
-            log("WARN", f"rate limit hit for {ip}")
+            log("WARN", f"rate limit hit for {rate_bucket(ip)}")
             self._json(429, {"error": "rate limit exceeded — try again shortly"})
             return
 
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length > 65536:
-            self._json(413, {"error": "payload too large"})
+        try:
+            raw = self.rfile.read(length) if length else b"{}"
+        except (socket.timeout, TimeoutError, OSError):
+            self.close_connection = True
+            self._json(408, {"error": "request timeout"})
             return
-        raw = self.rfile.read(length) if length else b"{}"
-        ctype = self.headers.get("Content-Type", "")
         invite = ""
         slug = ""
         try:
-            if "application/json" in ctype:
-                payload = json.loads(raw.decode("utf-8") or "{}")
-                if not isinstance(payload, dict):
-                    raise ValueError("expected object")
-                slug = str(payload.get("slug", "")).strip().lower()
-                invite = str(payload.get("invite_code", "")).strip()
-            else:
-                qs = parse_qs(raw.decode("utf-8"))
-                slug = (qs.get("slug", [""])[0] or "").strip().lower()
-                invite = (qs.get("invite_code", [""])[0] or "").strip()
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("expected object")
+            slug = str(payload.get("slug", "")).strip().lower()
+            invite = str(payload.get("invite_code", "")).strip()
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._json(400, {"error": "invalid JSON body"})
             return
 
@@ -556,36 +680,85 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": err})
             return
 
-        rc, stdout, stderr = create_org(slug)
+        if not _create_slots.acquire(blocking=False):
+            self._json(503, {"error": "too many concurrent creations — try again shortly"})
+            return
+        try:
+            if MAX_ORGS > 0 and count_orgs() >= MAX_ORGS:
+                log("WARN", "org cap reached")
+                self._json(503, {"error": "organization limit reached"})
+                return
+            rc, stdout, stderr = create_org(slug)
+        finally:
+            _create_slots.release()
         if rc != 0:
-            msg = stderr or stdout or f"create failed (exit {rc})"
-            # Avoid leaking host paths excessively; keep last line.
+            msg = _redact(stderr or stdout or f"create failed (exit {rc})")
             last = msg.strip().splitlines()[-1] if msg.strip() else msg
             self._json(409 if "already exists" in msg.lower() else 500, {"error": last})
             return
 
         url = f"https://{slug}.{BASE_DOMAIN}"
-        # Prefer URL printed by existan-org if present.
         for line in reversed((stdout or "").splitlines()):
             line = line.strip()
             if line.startswith("https://"):
                 url = line
                 break
-        self._json(201, {"slug": slug, "url": url, "status": "created"})
+        resp = {"slug": slug, "url": url, "status": "created"}
+        token = parse_setup_token(stdout)
+        if token:
+            resp["setup_token"] = token
+        self._json(201, resp)
+
+
+class UnixHTTPServer(UnixStreamServer, ThreadingHTTPServer):
+    """ThreadingHTTPServer on an AF_UNIX socket."""
+
+    address_family = socket.AF_UNIX
+
+    def server_bind(self) -> None:
+        UnixStreamServer.server_bind(self)
+        self.server_name = "unix"
+        self.server_port = 0
+
+    def get_request(self):
+        conn, _ = super().get_request()
+        return conn, ""
+
+
+def make_unix_server(path: str, handler=Handler) -> "UnixHTTPServer":
+    try:
+        if os.path.exists(path) or os.path.islink(path):
+            os.unlink(path)
+    except OSError:
+        pass
+    old = os.umask(0o117)
+    try:
+        httpd = UnixHTTPServer(path, handler)
+    finally:
+        os.umask(old)
+    os.chmod(path, 0o660)
+    return httpd
 
 
 def main() -> None:
-    log("STEP", f"starting provisioner on {BIND}:{PORT} (BASE_DOMAIN={BASE_DOMAIN})")
+    where = SOCKET_PATH or f"{BIND}:{PORT}"
+    log("STEP", f"starting provisioner on {where} (BASE_DOMAIN={BASE_DOMAIN})")
     if INVITE_CODE:
-        log("INFO", "invite code required for POST /api/orgs")
+        log("INFO", "invite code accepted for POST /api/orgs")
     if ADMIN_TOKEN:
         log("INFO", "admin bearer token accepted")
     if not INVITE_CODE and not ADMIN_TOKEN:
-        log("WARN", "no invite code or admin token — create is open (rate-limited)")
+        if ALLOW_OPEN:
+            log("WARN", "PROVISIONER_ALLOW_OPEN=1 — create is open (rate-limited)")
+        else:
+            log("ERR", "no invite code or admin token and PROVISIONER_ALLOW_OPEN!=1 — all creates will be rejected")
     log("INFO", f"existan-org bin: {EXISTAN_ORG_BIN}")
-    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
+    if SOCKET_PATH:
+        httpd = make_unix_server(SOCKET_PATH)
+    else:
+        httpd = ThreadingHTTPServer((BIND, PORT), Handler)
     try:
-        log("OK", f"listening http://{BIND}:{PORT}")
+        log("OK", f"listening {where}")
         httpd.serve_forever()
     except KeyboardInterrupt:
         log("INFO", "shutting down")
