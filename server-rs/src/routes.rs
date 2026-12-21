@@ -1056,6 +1056,17 @@ fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Res
     }
 }
 
+/// True when first-admin setup is still required AND `EXISTAN_SETUP_TOKEN` is configured.
+fn setup_token_required(needs_setup: bool) -> bool {
+    if !needs_setup {
+        return false;
+    }
+    match std::env::var("EXISTAN_SETUP_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => true,
+        _ => false,
+    }
+}
+
 async fn auth_me(
     State(state): State<AppState>,
     MaybeAuth(actor): MaybeAuth,
@@ -1066,6 +1077,7 @@ async fn auth_me(
     } else {
         false
     };
+    let setup_token_required = setup_token_required(needs_setup);
 
     if let Some(actor) = actor {
         if actor.is_agent() {
@@ -1082,6 +1094,7 @@ async fn auth_me(
                 "user": Value::Null,
                 "mode": mode,
                 "needs_setup": needs_setup,
+                "setup_token_required": setup_token_required,
             })));
         }
         let user = if state.auth_enabled {
@@ -1108,6 +1121,7 @@ async fn auth_me(
             "user": user,
             "mode": mode,
             "needs_setup": false,
+            "setup_token_required": false,
         })));
     }
 
@@ -1119,6 +1133,7 @@ async fn auth_me(
         "user": Value::Null,
         "mode": mode,
         "needs_setup": needs_setup,
+        "setup_token_required": setup_token_required,
     })))
 }
 
@@ -1133,6 +1148,7 @@ async fn auth_mode(State(state): State<AppState>) -> Result<impl IntoResponse, A
         "mode": mode,
         "engine": "rust-sqlite",
         "needs_setup": needs_setup,
+        "setup_token_required": setup_token_required(needs_setup),
         "auth_enabled": state.auth_enabled,
     })))
 }

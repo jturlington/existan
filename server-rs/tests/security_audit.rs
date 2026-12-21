@@ -149,6 +149,60 @@ async fn h4_setup_requires_token_when_env_set() {
 }
 
 #[tokio::test]
+async fn auth_me_reports_setup_token_required() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Unset: needs setup but no token required.
+    std::env::remove_var("EXISTAN_SETUP_TOKEN");
+    let app = test_router_with_auth(Db::open_in_memory().unwrap(), true);
+    let (status, body, _) =
+        request_json(app.clone(), "GET", "/api/auth/me", None, None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["needs_setup"], true, "{body}");
+    assert_eq!(body["setup_token_required"], false, "{body}");
+
+    // Set: needs setup and token required.
+    std::env::set_var("EXISTAN_SETUP_TOKEN", "host-issued-setup-token");
+    let (status, body, _) =
+        request_json(app.clone(), "GET", "/api/auth/me", None, None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["needs_setup"], true, "{body}");
+    assert_eq!(body["setup_token_required"], true, "{body}");
+
+    let (status, body, cookie) = request_json(
+        app.clone(),
+        "POST",
+        "/api/auth/setup",
+        Some(json!({
+            "email": "admin@example.com",
+            "password": "adminpass1234",
+            "display_name": "Admin",
+            "setup_token": "host-issued-setup-token"
+        })),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let cookie = cookie.expect("session cookie");
+
+    // After setup: flag clears even if env is still set.
+    let (status, body, _) = request_json(
+        app,
+        "GET",
+        "/api/auth/me",
+        None,
+        Some(&cookie),
+        &[],
+    )
+    .await;
+    std::env::remove_var("EXISTAN_SETUP_TOKEN");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["needs_setup"], false, "{body}");
+    assert_eq!(body["setup_token_required"], false, "{body}");
+}
+
+#[tokio::test]
 async fn m11_cross_site_cookie_mutation_rejected() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("EXISTAN_SETUP_TOKEN");

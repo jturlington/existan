@@ -338,9 +338,13 @@ export function App() {
     "open",
   );
   const [needsSetup, setNeedsSetup] = createSignal(false);
+  const [authStatus, setAuthStatus] = createSignal<{
+    setup_token_required: boolean;
+  }>({ setup_token_required: false });
   const [authEmail, setAuthEmail] = createSignal("");
   const [authPassword, setAuthPassword] = createSignal("");
   const [authDisplayName, setAuthDisplayName] = createSignal("");
+  const [authSetupToken, setAuthSetupToken] = createSignal("");
   const [inviteCode, setInviteCode] = createSignal(readInviteCodeFromUrl());
   const [authError, setAuthError] = createSignal("");
   const [authInfo, setAuthInfo] = createSignal("");
@@ -1024,6 +1028,9 @@ export function App() {
       const status = await fetchAuthStatus();
       setAuthSessionMode(status.mode === "auth" ? "auth" : "open");
       setNeedsSetup(Boolean(status.needs_setup));
+      setAuthStatus({
+        setup_token_required: Boolean(status.setup_token_required),
+      });
       setUser(status.user);
       if (status.needs_setup) {
         setAuthMode("setup");
@@ -1104,12 +1111,20 @@ export function App() {
     try {
       let nextUser: AuthUser;
       if (authMode() === "setup") {
+        const setupToken = authSetupToken().trim();
+        if (authStatus().setup_token_required && !setupToken) {
+          setAuthError("Setup token is required.");
+          return;
+        }
         nextUser = await setupAdmin({
           email,
           password,
           display_name: displayName || undefined,
+          setup_token: setupToken || undefined,
         });
         setNeedsSetup(false);
+        setAuthStatus({ setup_token_required: false });
+        setAuthSetupToken("");
       } else if (authMode() === "invite") {
         const code = inviteCode().trim();
         if (!code) {
@@ -3682,6 +3697,32 @@ export function App() {
                     onInput={(e) => setAuthDisplayName(e.currentTarget.value)}
                     class={fieldClass}
                     placeholder="How you appear on the board"
+                  />
+                </div>
+              </Show>
+              <Show
+                when={
+                  authMode() === "setup" && authStatus().setup_token_required
+                }
+              >
+                <div>
+                  <label
+                    for="auth-setup-token"
+                    class="mb-1.5 block text-sm font-medium text-[color:var(--color-ink-soft)]"
+                  >
+                    Setup token
+                  </label>
+                  <input
+                    id="auth-setup-token"
+                    name="setup_token"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck={false}
+                    required
+                    value={authSetupToken()}
+                    onInput={(e) => setAuthSetupToken(e.currentTarget.value)}
+                    class={fieldClass}
+                    placeholder="From EXISTAN_SETUP_TOKEN"
                   />
                 </div>
               </Show>
