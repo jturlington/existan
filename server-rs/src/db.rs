@@ -1839,6 +1839,12 @@ impl Db {
         body: &CardWriteBody,
         actor: &RequestActor,
     ) -> DbResult<Card> {
+        // N3 defense-in-depth: board mutations require member/admin even via plugins.
+        if !actor.can_write_board() {
+            return Err(DbError::Forbidden(
+                "Write access requires member or admin role.".into(),
+            ));
+        }
         let existing = self.get_card(id)?;
         let project_id = existing.project_id.unwrap();
 
@@ -3940,12 +3946,14 @@ impl Db {
                 DbError::Unauthorized("Invalid or revoked agent token.".into())
             })?;
         if let Some(exp) = row.token_expires_at.as_deref() {
-            if let Ok(when) = chrono::DateTime::parse_from_rfc3339(exp) {
-                if chrono::Utc::now() > when.with_timezone(&chrono::Utc) {
-                    return Err(DbError::Unauthorized(
-                        "Invalid or revoked agent token.".into(),
-                    ));
-                }
+            // N8: fail closed on malformed expiry timestamps.
+            let when = chrono::DateTime::parse_from_rfc3339(exp).map_err(|_| {
+                DbError::Unauthorized("Invalid or revoked agent token.".into())
+            })?;
+            if chrono::Utc::now() > when.with_timezone(&chrono::Utc) {
+                return Err(DbError::Unauthorized(
+                    "Invalid or revoked agent token.".into(),
+                ));
             }
         }
         Ok(row)
@@ -3995,6 +4003,19 @@ impl Db {
                 }
             }
         };
+        // N4: empty project allowlist would deny everything; reject at creation.
+        if let Some(ref ids) = token_project_ids {
+            if ids.is_empty() {
+                return Err(DbError::BadRequest(
+                    "project_ids must not be an empty array.".into(),
+                ));
+            }
+            if ids.iter().any(|id| *id < 1) {
+                return Err(DbError::BadRequest(
+                    "project_ids must contain positive integers.".into(),
+                ));
+            }
+        }
         let (token, prefix, hash) = Self::generate_agent_token();
         let secret = if url.is_some() {
             Some(Self::generate_webhook_secret())
@@ -4153,12 +4174,21 @@ impl Db {
         let id = Uuid::new_v4().to_string();
         let now = Self::now();
         let err = error.map(|e| {
-            if e.len() > 500 {
-                e[..500].to_string()
+            let redacted = crate::http_security::redact_url(e);
+            // Prefer redacting URL-shaped errors; fall back to truncating raw text.
+            let safe = if redacted != "[invalid-url]" && e.contains("://") {
+                redacted
             } else {
                 e.to_string()
+            };
+            if safe.len() > 500 {
+                safe[..500].to_string()
+            } else {
+                safe
             }
         });
+        // N7: never persist query-string secrets from webhook URLs.
+        let safe_url = crate::http_security::redact_url(url);
         self.conn.execute(
             "INSERT INTO webhook_deliveries (
                id, agent_id, delivery_id, event, project_id, card_id, url,
@@ -4171,7 +4201,7 @@ impl Db {
                 event,
                 project_id,
                 card_id,
-                url,
+                safe_url,
                 status_code.map(|s| s as i64),
                 if ok { 1 } else { 0 },
                 attempts as i64,
@@ -4656,5 +4686,21 @@ mod tests {
         db.delete_dependency(card_a.id, card_a.id, card_b.id, "blocks")
             .unwrap();
         assert!(db.list_dependencies(card_a.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn n8_malformed_token_expiry_fails_closed() {
+        let db = Db::open_in_memory().unwrap();
+        let (agent, token, _) = db
+            .create_agent("Expiring", "member", None, None, None, None, None)
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE agents SET token_expires_at = ?1 WHERE id = ?2",
+                params!["not-a-date", agent.id],
+            )
+            .unwrap();
+        let err = db.resolve_agent_token(&token).unwrap_err();
+        assert!(matches!(err, DbError::Unauthorized(_)), "{err:?}");
     }
 }

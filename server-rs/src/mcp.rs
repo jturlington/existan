@@ -343,11 +343,11 @@ fn dispatch_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let projects = with_db_mcp(state, |db| db.list_projects())?;
-            let filtered: Vec<_> = if include_archived {
-                projects
-            } else {
-                projects.into_iter().filter(|p| !p.archived).collect()
-            };
+            let filtered: Vec<_> = projects
+                .into_iter()
+                .filter(|p| include_archived || !p.archived)
+                .filter(|p| actor.allows_project(p.id))
+                .collect();
             Ok(json!({ "projects": filtered }))
         }
         "list_columns" => {
@@ -373,6 +373,7 @@ fn dispatch_tool(
         }
         "get_card" => {
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             with_db_mcp(state, |db| db.get_card_detail_json(card_id))
         }
         "create_card" => {
@@ -405,6 +406,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let mut patch_args = args.clone();
             if let Some(obj) = patch_args.as_object_mut() {
                 obj.remove("card_id");
@@ -441,6 +443,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let column_id = require_str(&args, "column_id")?.to_string();
             let position = args.get("position").and_then(|v| v.as_f64());
             let body = CardWriteBody {
@@ -471,6 +474,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let body_text = require_str(&args, "body")?;
             let comment =
                 with_db_mcp(state, |db| db.create_comment_as(card_id, body_text, actor))?;
@@ -490,8 +494,8 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            let card = require_scoped_card(state, actor, card_id)?;
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
-            let card = with_db_mcp(state, |db| db.get_card(card_id))?;
             check_before_card_claim(&state.plugins, &state.db, actor, &card)?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
@@ -511,6 +515,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let card = with_db_mcp(state, |db| db.release_card(card_id, actor))?;
             if let Ok(ctx) = with_db_mcp(state, |db| {
                 let project = db.get_project(card.project_id.unwrap_or(0))?;
@@ -615,6 +620,18 @@ fn require_scoped_project(actor: &RequestActor, project_id: i64) -> Result<(), D
             "Agent token is not scoped to this project.".into(),
         ))
     }
+}
+
+fn require_scoped_card(
+    state: &AppState,
+    actor: &RequestActor,
+    card_id: i64,
+) -> Result<crate::models::Card, DbError> {
+    let card = with_db_mcp(state, |db| db.get_card(card_id))?;
+    if let Some(pid) = card.project_id {
+        require_scoped_project(actor, pid)?;
+    }
+    Ok(card)
 }
 
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, DbError> {

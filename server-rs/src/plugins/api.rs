@@ -13,12 +13,30 @@ use super::{
 };
 use crate::console::emit_event;
 use crate::db::Db;
-use crate::models::CardWriteBody;
+use crate::models::{CardWriteBody, RequestActor};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value as LuaValue};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// N3: viewers must not mutate via Lua even from GET plugin routes.
+fn require_lua_write() -> mlua::Result<()> {
+    let role = current_caller_role();
+    let actor = RequestActor {
+        actor_type: "user".into(),
+        id: "plugin-caller".into(),
+        name: "plugin-caller".into(),
+        role,
+        project_scope: None,
+    };
+    if !actor.can_write_board() {
+        return Err(mlua::Error::runtime(
+            "Write access requires member or admin role.",
+        ));
+    }
+    Ok(())
+}
 
 pub fn install_existan_api(
     lua: &Lua,
@@ -451,6 +469,7 @@ fn install_cards_api(
         let db = db.clone();
         let plugin_id = plugin_id.to_string();
         let update = lua.create_function(move |lua, (card_id, patch): (i64, Table)| {
+            require_lua_write()?;
             let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let mut body = table_to_card_patch(lua, &patch)?;
             let card_json = with_db_lua(&db, |db| {
@@ -475,6 +494,7 @@ fn install_cards_api(
     {
         let db = db.clone();
         let add_tag = lua.create_function(move |lua, (card_id, tag): (i64, String)| {
+            require_lua_write()?;
             let card_json = with_db_lua(&db, |db| {
                 let card = db
                     .add_card_tag_by_name(card_id, &tag, None)
@@ -490,6 +510,7 @@ fn install_cards_api(
     {
         let db = db.clone();
         let remove_tag = lua.create_function(move |lua, (card_id, tag): (i64, String)| {
+            require_lua_write()?;
             let card_json = with_db_lua(&db, |db| {
                 let card = db
                     .remove_card_tag_by_name(card_id, &tag)
@@ -506,6 +527,7 @@ fn install_cards_api(
         let db = db.clone();
         let set_meta = lua.create_function(
             move |lua, (card_id, key, value): (i64, String, LuaValue)| {
+                require_lua_write()?;
                 let json_val = lua_to_json_full(lua, value)?;
                 let card_json = with_db_lua(&db, |db| {
                     let card = db
@@ -524,6 +546,7 @@ fn install_cards_api(
         let db = db.clone();
         let plugin_id = plugin_id.to_string();
         let move_fn = lua.create_function(move |lua, (card_id, column): (i64, String)| {
+            require_lua_write()?;
             let actor = plugin_actor_for(&plugin_id, &current_caller_role());
             let (card_json, after_ctx) = with_db_lua(&db, |db| {
                 let existing = db.get_card(card_id).map_err(|e| e.to_string())?;
@@ -616,6 +639,7 @@ fn install_comments_api(
     let comments = lua.create_table()?;
     let plugin_id = plugin_id.to_string();
     let add = lua.create_function(move |lua, (card_id, body): (i64, String)| {
+        require_lua_write()?;
         let actor = plugin_actor_for(&plugin_id, &current_caller_role());
         let (comment_json, after_ctx) = with_db_lua(&db, |db| {
             let comment = db

@@ -111,6 +111,8 @@ RATE_WINDOW = int(os.environ.get("PROVISIONER_RATE_WINDOW_SEC", "60"))
 EXISTAN_ORG_BIN = os.environ.get("EXISTAN_ORG_BIN", "/usr/local/bin/existan-org")
 HERE = Path(__file__).resolve().parent
 _create_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CREATES)
+# Serializes count_orgs() + create so concurrent requests cannot exceed MAX_ORGS (N9).
+_org_create_lock = threading.Lock()
 
 
 def validate_slug(slug: str) -> Optional[str]:
@@ -684,11 +686,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(503, {"error": "too many concurrent creations — try again shortly"})
             return
         try:
-            if MAX_ORGS > 0 and count_orgs() >= MAX_ORGS:
-                log("WARN", "org cap reached")
-                self._json(503, {"error": "organization limit reached"})
-                return
-            rc, stdout, stderr = create_org(slug)
+            with _org_create_lock:
+                if MAX_ORGS > 0 and count_orgs() >= MAX_ORGS:
+                    log("WARN", "org cap reached")
+                    self._json(503, {"error": "organization limit reached"})
+                    return
+                rc, stdout, stderr = create_org(slug)
         finally:
             _create_slots.release()
         if rc != 0:

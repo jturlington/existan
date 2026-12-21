@@ -459,6 +459,28 @@ fn require_write(actor: &RequestActor) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn require_scoped_project(actor: &RequestActor, project_id: i64) -> Result<(), ApiError> {
+    if actor.allows_project(project_id) {
+        Ok(())
+    } else {
+        Err(ApiError(DbError::Forbidden(
+            "Agent token is not scoped to this project.".into(),
+        )))
+    }
+}
+
+fn require_card_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    card_id: i64,
+) -> Result<crate::models::Card, ApiError> {
+    let card = with_db(state, |db| db.get_card(card_id))?;
+    if let Some(pid) = card.project_id {
+        require_scoped_project(actor, pid)?;
+    }
+    Ok(card)
+}
+
 /// Shared project create/edit/archive/delete: admin or member (not viewer).
 fn require_project_mutator(actor: &RequestActor) -> Result<(), ApiError> {
     if !actor.is_member_or_admin() {
@@ -1067,14 +1089,51 @@ async fn auth_mode(State(state): State<AppState>) -> Result<impl IntoResponse, A
     })))
 }
 
+/// N5: ignore XFF unless EXISTAN_TRUST_PROXY=1 (trusted reverse proxy).
+/// When trusted, take the rightmost non-loopback hop and bucket IPv6 by /64.
 fn client_ip_from_headers(headers: &HeaderMap) -> String {
-    headers
+    let trust_proxy = crate::http_security::env_truthy("EXISTAN_TRUST_PROXY");
+    if !trust_proxy {
+        // Fail closed: untrusted peers cannot spoof XFF.
+        return "direct".into();
+    }
+    let xff = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+        .unwrap_or("");
+    if xff.is_empty() {
+        return "direct".into();
+    }
+    let mut chosen = None;
+    for hop in xff.split(',').map(str::trim).rev() {
+        if hop.is_empty() {
+            continue;
+        }
+        if let Ok(addr) = hop.parse::<std::net::IpAddr>() {
+            if addr.is_loopback() {
+                continue;
+            }
+            chosen = Some(addr);
+            break;
+        }
+        // Non-IP hop — treat as opaque client id.
+        return hop.to_string();
+    }
+    match chosen {
+        Some(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return v4.to_string();
+            }
+            // Bucket IPv6 by /64.
+            let seg = v6.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                seg[0], seg[1], seg[2], seg[3]
+            )
+        }
+        Some(v4) => v4.to_string(),
+        None => "direct".into(),
+    }
 }
 
 fn auth_rate_limit_or_err(headers: &HeaderMap, account: &str) -> Result<(), ApiError> {
@@ -1428,6 +1487,10 @@ async fn list_projects(
     let projects = with_db(&state, |db| {
         db.list_projects_for_user(uid.as_deref())
     })?;
+    let projects: Vec<_> = projects
+        .into_iter()
+        .filter(|p| actor.allows_project(p.id))
+        .collect();
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -1464,6 +1527,7 @@ async fn patch_project(
     Json(body): Json<PatchProjectBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_project_mutator(&actor)?;
+    require_scoped_project(&actor, id)?;
     let before = with_db(&state, |db| db.get_project(id))?;
     let project = with_db(&state, |db| {
         db.patch_project(
@@ -1505,6 +1569,7 @@ async fn delete_project(
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_project_mutator(&actor)?;
+    require_scoped_project(&actor, id)?;
     let name = with_db(&state, |db| db.get_project(id)).map(|p| p.name)?;
     with_db(&state, |db| db.delete_project(id))?;
     emit_event("[PROJECT]", format!("deleted id={id} name='{name}'"));
@@ -1577,10 +1642,11 @@ struct MetricsQuery {
 
 async fn project_metrics(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
     Query(q): Query<MetricsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_scoped_project(&actor, id)?;
     let days = parse_metrics_days(q.days.as_deref()).ok_or_else(|| {
         ApiError(DbError::BadRequest(
             "days must be an integer between 7 and 90.".into(),
@@ -1592,7 +1658,7 @@ async fn project_metrics(
 
 async fn list_columns_query(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let project_id = q
@@ -1601,15 +1667,17 @@ async fn list_columns_query(
     if project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, project_id)?;
     let columns = with_db(&state, |db| db.list_columns(project_id))?;
     Ok(Json(json!({ "columns": columns })))
 }
 
 async fn list_project_columns(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_scoped_project(&actor, id)?;
     let columns = with_db(&state, |db| db.list_columns(id))?;
     Ok(Json(json!({ "columns": columns })))
 }
@@ -1621,6 +1689,7 @@ async fn create_project_column(
     Json(body): Json<CreateColumnBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    require_scoped_project(&actor, id)?;
     let stage = body.stage_type.as_deref().unwrap_or("active");
     let column = with_db(&state, |db| {
         db.create_column(
@@ -1652,6 +1721,7 @@ async fn create_column_query(
         .get("project_id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| ApiError(DbError::BadRequest("project_id is required.".into())))?;
+    require_scoped_project(&actor, project_id)?;
     let name = body
         .get("name")
         .and_then(|v| v.as_str())
@@ -1738,15 +1808,20 @@ async fn delete_column(
 
 async fn list_cards(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(pid) = q.project_id {
         if pid < 1 {
             return Err(ApiError(DbError::BadRequest("Invalid project_id.".into())));
         }
+        require_scoped_project(&actor, pid)?;
     }
     let cards = with_db(&state, |db| db.list_cards(q.project_id))?;
+    let cards: Vec<_> = cards
+        .into_iter()
+        .filter(|c| c.project_id.map(|pid| actor.allows_project(pid)).unwrap_or(true))
+        .collect();
     Ok(Json(json!({ "cards": cards })))
 }
 
@@ -1756,6 +1831,9 @@ async fn create_card(
     Json(body): Json<CardWriteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    if let Some(pid) = body.project_id {
+        require_scoped_project(&actor, pid)?;
+    }
     check_before_card_create(&state.plugins, &state.db, &actor, &body)
         .map_err(ApiError::from)?;
     let card = with_db(&state, |db| db.create_card_as(&body, &actor))?;
@@ -1796,9 +1874,9 @@ async fn patch_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let before = require_card_in_scope(&state, &actor, id)?;
     check_before_card_move(&state.plugins, &state.db, &actor, id, &body)
         .map_err(ApiError::from)?;
-    let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
     let from_column = before
         .column_id
@@ -1861,6 +1939,7 @@ async fn delete_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let card = with_db(&state, |db| db.take_card(id))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1887,7 +1966,7 @@ async fn claim_card(
     }
     let ttl = clamp_claim_ttl(body.ok().and_then(|Json(b)| b.ttl_seconds));
     let who = actor_label(&actor.actor_type, &actor.name);
-    let card = with_db(&state, |db| db.get_card(id))?;
+    let card = require_card_in_scope(&state, &actor, id)?;
     check_before_card_claim(&state.plugins, &state.db, &actor, &card)
         .map_err(ApiError::from)?;
     match with_db(&state, |db| db.claim_card(id, &actor, ttl)) {
@@ -1951,6 +2030,7 @@ async fn release_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let card = with_db(&state, |db| db.release_card(id, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1987,6 +2067,7 @@ async fn claim_next_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid project id.".into())));
     }
+    require_scoped_project(&actor, id)?;
     let body = body.ok().map(|Json(b)| b).unwrap_or_default();
     let ttl = clamp_claim_ttl(body.ttl_seconds);
     let card = claim_next_respecting_plugins(
@@ -2087,9 +2168,10 @@ async fn delete_subtask(
 
 async fn list_comments(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let comments = with_db(&state, |db| db.list_comments(id))?;
     Ok(Json(json!({ "comments": comments })))
 }
@@ -2101,6 +2183,7 @@ async fn create_comment(
     Json(body): Json<CreateCommentBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let comment = with_db(&state, |db| {
         db.create_comment_as(id, &body.body, &actor)
     })?;

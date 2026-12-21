@@ -122,11 +122,26 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
-    // IPv4-mapped
+    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d).
+    // Prefer to_ipv4() so compatible forms like ::10.0.0.1 are not missed.
+    if let Some(v4) = ip.to_ipv4() {
+        return is_blocked_ipv4(v4);
+    }
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
     let segments = ip.segments();
+    // NAT64 well-known prefixes: 64:ff9b::/96 and 64:ff9b:1::/48 (N6).
+    if segments[0] == 0x64 && segments[1] == 0xff9b {
+        // 64:ff9b::/96
+        if segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0 {
+            return true;
+        }
+        // 64:ff9b:1::/48
+        if segments[2] == 1 {
+            return true;
+        }
+    }
     // Link-local fe80::/10
     if (segments[0] & 0xffc0) == 0xfe80 {
         return true;
@@ -135,7 +150,7 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if (segments[0] & 0xfe00) == 0xfc00 {
         return true;
     }
-    // IPv4-compatible deprecated / site-local deprecated
+    // Site-local deprecated fec0::/10
     if (segments[0] & 0xffc0) == 0xfec0 {
         return true;
     }
@@ -219,11 +234,13 @@ pub async fn resolve_public_addrs(
     Ok(addrs)
 }
 
-fn redact_url(url: &str) -> String {
+/// Strip query strings, fragments, and userinfo before logging or persisting URLs.
+pub fn redact_url(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) => {
             u.set_query(None);
             u.set_fragment(None);
+            let _ = u.set_username("");
             let _ = u.set_password(None);
             u.to_string()
         }
@@ -277,7 +294,7 @@ pub async fn hardened_request(
             builder = builder.body(b.clone());
         }
 
-        let resp = builder.send().await.map_err(redact_error_url)?;
+        let mut resp = builder.send().await.map_err(redact_error_url)?;
         let status = resp.status();
         if status.is_redirection() {
             if hop >= policy.max_redirects {
@@ -306,14 +323,22 @@ pub async fn hardened_request(
                 resp_headers.insert(k.to_string(), Value::String(s.to_string()));
             }
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() > policy.max_body_bytes {
-            return Err(format!(
-                "HTTP response body exceeds {} bytes",
-                policy.max_body_bytes
-            ));
+        // N10: stream chunks and abort as soon as the cap would be exceeded.
+        let mut collected = Vec::new();
+        loop {
+            let chunk = resp.chunk().await.map_err(|e| e.to_string())?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if collected.len().saturating_add(chunk.len()) > policy.max_body_bytes {
+                return Err(format!(
+                    "HTTP response body exceeds {} bytes",
+                    policy.max_body_bytes
+                ));
+            }
+            collected.extend_from_slice(&chunk);
         }
-        return Ok((status.as_u16(), resp_headers, bytes.to_vec()));
+        return Ok((status.as_u16(), resp_headers, collected));
     }
     Err(format!("redirect loop for {}", redact_url(url)))
 }
@@ -340,6 +365,18 @@ mod tests {
         assert!(is_blocked_ip("fe80::1".parse().unwrap()));
         assert!(!is_blocked_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_blocked_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocks_ipv4_compatible_mapped_and_nat64() {
+        // IPv4-compatible ::10.0.0.1
+        assert!(is_blocked_ip("::10.0.0.1".parse().unwrap()));
+        // IPv4-mapped metadata
+        assert!(is_blocked_ip("::ffff:169.254.169.254".parse().unwrap()));
+        // NAT64 well-known prefix embedding metadata
+        assert!(is_blocked_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        // NAT64 64:ff9b:1::/48
+        assert!(is_blocked_ip("64:ff9b:1::1".parse().unwrap()));
     }
 
     #[test]

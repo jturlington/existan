@@ -372,6 +372,25 @@ class ProvisionerTests(unittest.TestCase):
         code, _ = self._post("/api/orgs", {"slug": "busy-org", "invite_code": "invite-me"})
         self.assertEqual(code, 503)
 
+    def test_max_orgs_serialized_with_create_lock(self):
+        """N9: count check + create share _org_create_lock (no TOCTOU under concurrency)."""
+        self.assertTrue(hasattr(self.mod, "_org_create_lock"))
+        self.assertIsInstance(self.mod._org_create_lock, type(threading.Lock()))
+        held = []
+
+        def slow_create(slug: str):
+            held.append(self.mod._org_create_lock.locked())
+            return 0, f"https://{slug}.boards.test\n", ""
+
+        with tempfile.TemporaryDirectory() as root:
+            self.mod.ORGS_ROOT = root
+            self.mod.MAX_ORGS = 1
+            with mock.patch.object(self.mod, "create_org", side_effect=slow_create):
+                code, _ = self._post("/api/orgs", {"slug": "lock-org", "invite_code": "invite-me"})
+            self.assertEqual(code, 201)
+            # create_org ran while the lock was held by the request handler.
+            self.assertTrue(any(held))
+
     def test_setup_token_returned_not_logged(self):
         def fake_run(cmd, **kwargs):
             class R:

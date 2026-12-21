@@ -52,9 +52,9 @@ impl RequestActor {
 
     pub fn allows_project(&self, project_id: i64) -> bool {
         match &self.project_scope {
+            // None = unrestricted. Some([]) = explicitly empty allowlist (deny all).
             None => true,
-            Some(ids) if ids.is_empty() => true,
-            Some(ids) => ids.contains(&project_id),
+            Some(ids) => !ids.is_empty() && ids.contains(&project_id),
         }
     }
 
