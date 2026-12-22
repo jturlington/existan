@@ -600,6 +600,7 @@ async fn agents_crud_bearer_auth_and_actors() {
 
 #[tokio::test]
 async fn async_hmac_webhook_delivery_logged() {
+    std::env::set_var("EXISTAN_WEBHOOK_ALLOW_PRIVATE", "1");
     let hits: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
     let hits_clone = hits.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

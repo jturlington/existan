@@ -2,7 +2,7 @@
 
 use crate::auth::{
     generate_invite_code, generate_token, hash_password, hash_token, validate_password,
-    validate_role, verify_password, INVITE_TTL_SECS, SESSION_TTL_SECS,
+    validate_role, verify_password, SESSION_TTL_SECS,
 };
 use crate::custom_fields::{
     apply_metadata_create, apply_metadata_patch, metadata_to_text, options_to_json,
@@ -314,6 +314,8 @@ impl Db {
         self.ensure_column("agents", "webhook_secret", "TEXT")?;
         self.ensure_column("agents", "webhook_events", "TEXT")?;
         self.ensure_column("agents", "webhook_project_ids", "TEXT")?;
+        self.ensure_column("agents", "token_expires_at", "TEXT")?;
+        self.ensure_column("agents", "token_project_ids", "TEXT")?;
         // Project archive + description + per-user sidebar preferences.
         self.ensure_column("projects", "archived_at", "TEXT")?;
         self.ensure_column("projects", "description", "TEXT NOT NULL DEFAULT ''")?;
@@ -1837,6 +1839,12 @@ impl Db {
         body: &CardWriteBody,
         actor: &RequestActor,
     ) -> DbResult<Card> {
+        // N3 defense-in-depth: board mutations require member/admin even via plugins.
+        if !actor.can_write_board() {
+            return Err(DbError::Forbidden(
+                "Write access requires member or admin role.".into(),
+            ));
+        }
         let existing = self.get_card(id)?;
         let project_id = existing.project_id.unwrap();
 
@@ -3356,6 +3364,8 @@ impl Db {
             webhook_secret: row.get(9)?,
             webhook_events: Self::decode_string_list(row.get(10)?),
             webhook_project_ids: Self::decode_i64_list(row.get(11)?),
+            token_expires_at: row.get(12)?,
+            token_project_ids: Self::decode_i64_list(row.get(13)?),
         })
     }
 
@@ -3525,22 +3535,35 @@ impl Db {
         Ok((user, token))
     }
 
-    pub fn authenticate_user(&self, email: &str, password: &str) -> DbResult<(AuthUser, String)> {
+    /// Load credentials under the DB lock. Caller may verify Argon2 outside the lock.
+    pub fn load_user_for_login(&self, email: &str) -> DbResult<Option<(AuthUser, String)>> {
         let email = crate::auth::normalize_email(email).map_err(DbError::BadRequest)?;
-        let user = self
-            .find_user_by_email(&email)?
-            .ok_or_else(|| DbError::Unauthorized("Invalid email or password.".into()))?;
-        if !user.is_active {
-            return Err(DbError::Unauthorized("Account is deactivated.".into()));
-        }
-        let Some(hash) = user.password_hash.as_deref().filter(|h| !h.is_empty()) else {
-            return Err(DbError::Unauthorized("Invalid email or password.".into()));
+        let Some(user) = self.find_user_by_email(&email)? else {
+            return Ok(None);
         };
-        if !verify_password(password, hash) {
-            return Err(DbError::Unauthorized("Invalid email or password.".into()));
+        if !user.is_active {
+            return Ok(None);
         }
-        let token = self.create_session(&user.id)?;
-        Ok((user, token))
+        let Some(hash) = user.password_hash.clone().filter(|h| !h.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some((user, hash)))
+    }
+
+    pub fn authenticate_user(&self, email: &str, password: &str) -> DbResult<(AuthUser, String)> {
+        match self.load_user_for_login(email)? {
+            None => {
+                crate::auth::dummy_password_verify(password);
+                Err(DbError::Unauthorized("Invalid email or password.".into()))
+            }
+            Some((user, hash)) => {
+                if !verify_password(password, &hash) {
+                    return Err(DbError::Unauthorized("Invalid email or password.".into()));
+                }
+                let token = self.create_session(&user.id)?;
+                Ok((user, token))
+            }
+        }
     }
 
     pub fn change_password(
@@ -3548,6 +3571,7 @@ impl Db {
         user_id: &str,
         current_password: &str,
         new_password: &str,
+        keep_session_token: Option<&str>,
     ) -> DbResult<()> {
         validate_password(new_password).map_err(DbError::BadRequest)?;
         let user = self.get_user(user_id)?;
@@ -3565,7 +3589,24 @@ impl Db {
             "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
             params![new_hash, now, user_id],
         )?;
+        // Revoke all other sessions for this user (L4); keep the caller's session.
+        if let Some(raw) = keep_session_token.filter(|t| !t.is_empty()) {
+            let keep_hash = hash_token(raw);
+            let _ = self.conn.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+                params![user_id, keep_hash],
+            )?;
+        } else {
+            let _ = self.conn.execute(
+                "DELETE FROM sessions WHERE user_id = ?1",
+                params![user_id],
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn create_session_for_user(&self, user_id: &str) -> DbResult<String> {
+        self.create_session(user_id)
     }
 
     pub fn create_session(&self, user_id: &str) -> DbResult<String> {
@@ -3587,19 +3628,28 @@ impl Db {
 
     pub fn resolve_session_token(&self, raw_token: &str) -> DbResult<Option<AuthUser>> {
         let token_hash = hash_token(raw_token);
-        let now = Self::now();
-        let row: Option<(String, String)> = self
+        let now = chrono::Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let row: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT id, user_id FROM sessions
+                "SELECT id, user_id, last_seen_at FROM sessions
                  WHERE token_hash = ?1 AND expires_at > ?2",
-                params![token_hash, now],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![token_hash, now_s],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((session_id, user_id)) = row else {
+        let Some((session_id, user_id, last_seen)) = row else {
             return Ok(None);
         };
+        // Idle timeout (L4): revoke if last_seen is older than SESSION_IDLE_TTL_SECS.
+        if let Ok(seen) = chrono::DateTime::parse_from_rfc3339(&last_seen) {
+            let idle = chrono::Duration::seconds(crate::auth::SESSION_IDLE_TTL_SECS);
+            if now.signed_duration_since(seen.with_timezone(&chrono::Utc)) > idle {
+                let _ = self.delete_session_by_id(&session_id);
+                return Ok(None);
+            }
+        }
         let user = self.get_user(&user_id)?;
         if !user.is_active {
             let _ = self.delete_session_by_id(&session_id);
@@ -3616,7 +3666,7 @@ impl Db {
         }
         self.conn.execute(
             "UPDATE sessions SET last_seen_at = ?1 WHERE id = ?2",
-            params![now, session_id],
+            params![now_s, session_id],
         )?;
         Ok(Some(user))
     }
@@ -3699,9 +3749,12 @@ impl Db {
                 }
             }
         };
-        let ttl = expires_in_secs.unwrap_or(INVITE_TTL_SECS).max(60);
+        let hours = expires_in_secs.map(|secs| secs / 3600);
+        let ttl = crate::auth::clamp_invite_expiry_hours(hours).map_err(DbError::BadRequest)?;
         let now = chrono::Utc::now();
-        let expires = now + chrono::Duration::seconds(ttl);
+        let expires = now
+            .checked_add_signed(chrono::Duration::seconds(ttl))
+            .ok_or_else(|| DbError::BadRequest("invite expiry overflow".into()))?;
         let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let exp_s = expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let code = generate_invite_code();
@@ -3844,7 +3897,7 @@ impl Db {
 
     const AGENT_SELECT: &'static str = "SELECT id, name, role, token_prefix, token_hash,
             created_at, last_used_at, revoked_at, webhook_url, webhook_secret,
-            webhook_events, webhook_project_ids
+            webhook_events, webhook_project_ids, token_expires_at, token_project_ids
      FROM agents";
 
     pub fn list_agents(&self) -> DbResult<Vec<Agent>> {
@@ -3892,6 +3945,17 @@ impl Db {
             .ok_or_else(|| {
                 DbError::Unauthorized("Invalid or revoked agent token.".into())
             })?;
+        if let Some(exp) = row.token_expires_at.as_deref() {
+            // N8: fail closed on malformed expiry timestamps.
+            let when = chrono::DateTime::parse_from_rfc3339(exp).map_err(|_| {
+                DbError::Unauthorized("Invalid or revoked agent token.".into())
+            })?;
+            if chrono::Utc::now() > when.with_timezone(&chrono::Utc) {
+                return Err(DbError::Unauthorized(
+                    "Invalid or revoked agent token.".into(),
+                ));
+            }
+        }
         Ok(row)
     }
 
@@ -3910,6 +3974,8 @@ impl Db {
         webhook_url: Option<&str>,
         webhook_events: Option<Vec<String>>,
         webhook_project_ids: Option<Vec<i64>>,
+        expires_in_hours: Option<i64>,
+        token_project_ids: Option<Vec<i64>>,
     ) -> DbResult<(Agent, String, Option<String>)> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -3930,28 +3996,57 @@ impl Db {
                 let cleaned = u.trim();
                 if cleaned.is_empty() {
                     None
-                } else if !(cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
-                    return Err(DbError::BadRequest(
-                        "webhook_url must start with http:// or https://".into(),
-                    ));
                 } else {
+                    crate::http_security::validate_webhook_url(cleaned)
+                        .map_err(DbError::BadRequest)?;
                     Some(cleaned.to_string())
                 }
             }
         };
+        // N4: empty project allowlist would deny everything; reject at creation.
+        if let Some(ref ids) = token_project_ids {
+            if ids.is_empty() {
+                return Err(DbError::BadRequest(
+                    "project_ids must not be an empty array.".into(),
+                ));
+            }
+            if ids.iter().any(|id| *id < 1) {
+                return Err(DbError::BadRequest(
+                    "project_ids must contain positive integers.".into(),
+                ));
+            }
+        }
         let (token, prefix, hash) = Self::generate_agent_token();
         let secret = if url.is_some() {
             Some(Self::generate_webhook_secret())
         } else {
             None
         };
+        let token_expires_at = match expires_in_hours {
+            None => None,
+            Some(h) => {
+                if !(1..=8760).contains(&h) {
+                    return Err(DbError::BadRequest(
+                        "expires_in_hours must be between 1 and 8760.".into(),
+                    ));
+                }
+                let secs = h
+                    .checked_mul(3600)
+                    .ok_or_else(|| DbError::BadRequest("expires_in_hours overflow".into()))?;
+                let when = chrono::Utc::now()
+                    .checked_add_signed(chrono::Duration::seconds(secs))
+                    .ok_or_else(|| DbError::BadRequest("expires_in_hours overflow".into()))?;
+                Some(when.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            }
+        };
         let id = Uuid::new_v4().to_string();
         let now = Self::now();
         self.conn.execute(
             "INSERT INTO agents (
                id, name, role, token_prefix, token_hash, created_by, created_at,
-               webhook_url, webhook_secret, webhook_events, webhook_project_ids
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+               webhook_url, webhook_secret, webhook_events, webhook_project_ids,
+               token_expires_at, token_project_ids
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 trimmed,
@@ -3964,6 +4059,8 @@ impl Db {
                 secret,
                 Self::encode_json_opt(&webhook_events),
                 Self::encode_json_opt(&webhook_project_ids),
+                token_expires_at,
+                Self::encode_json_opt(&token_project_ids),
             ],
         )?;
         let agent = self.get_agent_row(&id)?.to_public();
@@ -3992,11 +4089,9 @@ impl Db {
             if cleaned.is_empty() {
                 row.webhook_url = None;
                 row.webhook_secret = None;
-            } else if !(cleaned.starts_with("http://") || cleaned.starts_with("https://")) {
-                return Err(DbError::BadRequest(
-                    "webhook_url must start with http:// or https://".into(),
-                ));
             } else {
+                crate::http_security::validate_webhook_url(cleaned)
+                    .map_err(DbError::BadRequest)?;
                 row.webhook_url = Some(cleaned.to_string());
                 if row.webhook_secret.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
                     let secret = Self::generate_webhook_secret();
@@ -4079,12 +4174,16 @@ impl Db {
         let id = Uuid::new_v4().to_string();
         let now = Self::now();
         let err = error.map(|e| {
-            if e.len() > 500 {
-                e[..500].to_string()
+            // Redact every embedded http(s) URL (userinfo/query), not only whole-string URLs.
+            let safe = crate::http_security::redact_urls_in_text(e);
+            if safe.len() > 500 {
+                safe[..500].to_string()
             } else {
-                e.to_string()
+                safe
             }
         });
+        // N7: never persist query-string secrets from webhook URLs.
+        let safe_url = crate::http_security::redact_url(url);
         self.conn.execute(
             "INSERT INTO webhook_deliveries (
                id, agent_id, delivery_id, event, project_id, card_id, url,
@@ -4097,7 +4196,7 @@ impl Db {
                 event,
                 project_id,
                 card_id,
-                url,
+                safe_url,
                 status_code.map(|s| s as i64),
                 if ok { 1 } else { 0 },
                 attempts as i64,
@@ -4511,7 +4610,7 @@ mod tests {
         assert_eq!(cards[0].title, "Step2 card");
 
         let (agent, token, _) = db
-            .create_agent("Migrated Bot", "member", None, None, None)
+            .create_agent("Migrated Bot", "member", None, None, None, None, None)
             .unwrap();
         assert!(token.starts_with("existan_ag_"));
         let actors = db.list_actors().unwrap();
@@ -4582,5 +4681,50 @@ mod tests {
         db.delete_dependency(card_a.id, card_a.id, card_b.id, "blocks")
             .unwrap();
         assert!(db.list_dependencies(card_a.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn n8_malformed_token_expiry_fails_closed() {
+        let db = Db::open_in_memory().unwrap();
+        let (agent, token, _) = db
+            .create_agent("Expiring", "member", None, None, None, None, None)
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE agents SET token_expires_at = ?1 WHERE id = ?2",
+                params!["not-a-date", agent.id],
+            )
+            .unwrap();
+        let err = db.resolve_agent_token(&token).unwrap_err();
+        assert!(matches!(err, DbError::Unauthorized(_)), "{err:?}");
+    }
+
+    #[test]
+    fn webhook_delivery_error_redacts_embedded_urls() {
+        let db = Db::open_in_memory().unwrap();
+        let (agent, _, _) = db
+            .create_agent("HookBot", "member", None, None, None, None, None)
+            .unwrap();
+        let err = "error sending request for url (https://user:pass@hook.example.com/path?token=secret): connection refused";
+        let delivery = db
+            .record_webhook_delivery(
+                &agent.id,
+                "deliv-1",
+                "card.created",
+                "https://hook.example.com/path?token=secret",
+                None,
+                false,
+                1,
+                Some(err),
+                None,
+                None,
+            )
+            .unwrap();
+        let stored = delivery.error.as_deref().unwrap_or("");
+        assert!(!stored.contains("pass"), "{stored}");
+        assert!(!stored.contains("token=secret"), "{stored}");
+        assert!(!stored.contains("user:"), "{stored}");
+        assert!(stored.contains("hook.example.com"), "{stored}");
+        assert!(!delivery.url.contains("token=secret"), "{}", delivery.url);
     }
 }

@@ -960,6 +960,7 @@ async fn wave2_webhook_notifier() {
         }
     });
 
+    std::env::set_var("EXISTAN_PLUGIN_HTTP_ALLOW_PRIVATE", "1");
     std::env::set_var(
         "EXISTAN_PLUGIN_HTTP_ALLOWLIST",
         format!("127.0.0.1:{port}"),

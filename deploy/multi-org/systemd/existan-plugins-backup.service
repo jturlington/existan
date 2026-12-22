@@ -1,0 +1,15 @@
+[Unit]
+Description=Existan nightly plugins sync to Backblaze B2
+Documentation=file:///usr/local/share/existan/docs/multi-org-hosting.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/existan-host/config.env
+EnvironmentFile=-/etc/existan-host/b2.env
+Environment=FORCE_COLOR=1
+ExecStart=/usr/local/bin/existan-backup-plugins
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

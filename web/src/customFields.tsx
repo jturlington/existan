@@ -304,10 +304,11 @@ export function CardMetadataBadges(props: CardMetadataBadgesProps): JSX.Element 
       }
       if (value == null || (typeof value === "string" && !value.trim())) continue;
       if (def.field_type === "url" && typeof value === "string") {
+        const href = /^https?:\/\//i.test(value.trim()) ? value.trim() : undefined;
         out.push({
           key: def.key,
           label: def.label,
-          href: value,
+          href,
           tone: "url",
         });
         continue;

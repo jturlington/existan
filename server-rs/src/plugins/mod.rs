@@ -72,6 +72,121 @@ thread_local! {
     static ACTIVE_ENGINE: RefCell<Option<SharedPluginEngine>> = const { RefCell::new(None) };
     static INVOCATION_TIMEOUT_MS: Cell<u128> = const { Cell::new(PLUGIN_TIMEOUT_MS) };
     static INVOCATION_INSTRUCTION_LIMIT: Cell<u64> = const { Cell::new(PLUGIN_INSTRUCTION_LIMIT) };
+    /// Absolute wall-clock deadline for the current invocation (never reset by HTTP pauses).
+    static INVOCATION_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Sticky abort flag — once set, host callbacks re-raise even through Lua pcall.
+    static INVOCATION_ABORTED: Cell<bool> = const { Cell::new(false) };
+    /// Caller's role for capping plugin_actor privilege (H11).
+    static CALLER_ROLE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Caller's project allowlist (None = unrestricted). Propagated into plugin_actor.
+    static CALLER_PROJECT_SCOPE: RefCell<Option<Vec<i64>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_caller_role() -> String {
+    CALLER_ROLE.with(|r| {
+        let s = r.borrow();
+        if s.is_empty() {
+            "member".into()
+        } else {
+            s.clone()
+        }
+    })
+}
+
+pub(crate) fn current_caller_project_scope() -> Option<Vec<i64>> {
+    CALLER_PROJECT_SCOPE.with(|s| s.borrow().clone())
+}
+
+pub fn set_caller_role(role: &str) {
+    CALLER_ROLE.with(|r| *r.borrow_mut() = role.to_string());
+}
+
+pub fn clear_caller_role() {
+    CALLER_ROLE.with(|r| r.borrow_mut().clear());
+}
+
+pub fn set_caller_project_scope(scope: Option<Vec<i64>>) {
+    CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = scope);
+}
+
+pub fn clear_caller_project_scope() {
+    CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = None);
+}
+
+/// Bind role + project_scope for the duration of a plugin HTTP/MCP invocation.
+pub fn set_caller_context(actor: &RequestActor) {
+    set_caller_role(&actor.role);
+    set_caller_project_scope(actor.project_scope.clone());
+}
+
+pub fn clear_caller_context() {
+    clear_caller_role();
+    clear_caller_project_scope();
+}
+
+/// RAII binder for caller role + project_scope. Restores the previous values on drop
+/// so nested hook / HTTP / MCP invocations cannot leak context across calls.
+pub struct CallerContextGuard {
+    prev_role: String,
+    prev_scope: Option<Vec<i64>>,
+}
+
+impl CallerContextGuard {
+    pub fn bind(actor: &RequestActor) -> Self {
+        let prev_role = CALLER_ROLE.with(|r| r.borrow().clone());
+        let prev_scope = CALLER_PROJECT_SCOPE.with(|s| s.borrow().clone());
+        set_caller_context(actor);
+        Self {
+            prev_role,
+            prev_scope,
+        }
+    }
+}
+
+impl Drop for CallerContextGuard {
+    fn drop(&mut self) {
+        CALLER_ROLE.with(|r| *r.borrow_mut() = std::mem::take(&mut self.prev_role));
+        CALLER_PROJECT_SCOPE.with(|s| *s.borrow_mut() = self.prev_scope.take());
+    }
+}
+
+/// Rebuild a RequestActor from a before_*/after_* event context (includes project_scope).
+fn actor_from_event_ctx(ctx: &Value) -> RequestActor {
+    let a = ctx.get("actor").cloned().unwrap_or(Value::Null);
+    let is_agent = a.get("is_agent").and_then(|v| v.as_bool()).unwrap_or(false);
+    let project_scope = match a.get("project_scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(arr.iter().filter_map(|v| v.as_i64()).collect()),
+        _ => None,
+    };
+    RequestActor {
+        actor_type: if is_agent {
+            "agent".into()
+        } else {
+            "user".into()
+        },
+        id: a
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        name: a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        role: a
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("member")
+            .to_string(),
+        project_scope,
+    }
+}
+
+#[allow(dead_code)] // used by host callbacks / future abort propagation
+pub(crate) fn invocation_was_aborted() -> bool {
+    INVOCATION_ABORTED.with(|c| c.get())
 }
 
 /// Built-in MCP tool names — plugin tools must not collide with these.
@@ -135,6 +250,8 @@ pub struct McpToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Minimum actor role: viewer | member | admin (default member for mutating tools).
+    pub min_role: Option<String>,
 }
 
 #[derive(Clone)]
@@ -148,6 +265,7 @@ pub(crate) struct RegisteredHttpRoute {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) handler: Function,
+    pub(crate) min_role: Option<String>,
 }
 
 /// Result of dispatching a plugin HTTP route.
@@ -374,7 +492,7 @@ impl PluginEngine {
     pub fn find_plugin_mcp_tool(
         &self,
         name: &str,
-    ) -> Option<(String, Function, Lua)> {
+    ) -> Option<(String, Function, Lua, Option<String>)> {
         for plugin in &self.plugins {
             if plugin.load_error.is_some() {
                 continue;
@@ -384,6 +502,7 @@ impl PluginEngine {
                     plugin.id.clone(),
                     tool.handler.clone(),
                     plugin.lua.clone(),
+                    tool.spec.min_role.clone(),
                 ));
             }
         }
@@ -398,6 +517,7 @@ impl PluginEngine {
         args: &Value,
         actor: &RequestActor,
     ) -> Result<Value, String> {
+        set_caller_context(actor);
         let ctx = json!({
             "actor": {
                 "id": actor.id,
@@ -406,9 +526,11 @@ impl PluginEngine {
                 "is_agent": actor.is_agent(),
             }
         });
-        with_ext_invocation_limits(|| {
+        let out = with_ext_invocation_limits(|| {
             invoke_lua_handler_two_args(lua, handler, args, &ctx, plugin_id, "mcp_tool")
-        })
+        });
+        clear_caller_context();
+        out
     }
 
     /// Look up a plugin HTTP route handler without invoking it.
@@ -417,7 +539,7 @@ impl PluginEngine {
         plugin_id: &str,
         method: &str,
         path: &str,
-    ) -> Result<(Function, Lua), String> {
+    ) -> Result<(Function, Lua, Option<String>), String> {
         let method = method.to_ascii_uppercase();
         let path = normalize_plugin_route_path(path)?;
         let plugin = self
@@ -430,7 +552,11 @@ impl PluginEngine {
             .iter()
             .find(|r| r.method == method && r.path == path)
             .ok_or_else(|| format!("No route {method} {path} on plugin '{plugin_id}'"))?;
-        Ok((route.handler.clone(), plugin.lua.clone()))
+        Ok((
+            route.handler.clone(),
+            plugin.lua.clone(),
+            route.min_role.clone(),
+        ))
     }
 
     /// Invoke a previously looked-up HTTP route. Do not hold the engine lock.
@@ -497,7 +623,10 @@ impl PluginEngine {
     }
 
     /// Run before_* gate handlers. First rejection short-circuits.
+    /// Binds the triggering actor's role + project_scope for the duration of the gates.
     pub fn run_gates(&self, event: &str, ctx: &Value) -> Result<(), PluginReject> {
+        let actor = actor_from_event_ctx(ctx);
+        let _guard = CallerContextGuard::bind(&actor);
         for plugin in &self.plugins {
             if plugin.load_error.is_some() {
                 continue;
@@ -526,7 +655,10 @@ impl PluginEngine {
     }
 
     /// Dispatch after_* handlers; errors are recorded and do not propagate.
+    /// Binds the triggering actor's role + project_scope for the duration of the hooks.
     pub fn dispatch_after(&mut self, event: &str, ctx: &Value) {
+        let actor = actor_from_event_ctx(ctx);
+        let _guard = CallerContextGuard::bind(&actor);
         let plugin_ids: Vec<String> = self
             .plugins
             .iter()
@@ -830,6 +962,30 @@ fn harden_globals(lua: &Lua) -> mlua::Result<()> {
         }
     }
     globals.set("os", safe_os)?;
+
+    // Cap Lua string pattern length/complexity (H10).
+    const MAX_PATTERN_LEN: usize = 256;
+    if let Ok(string_tbl) = globals.get::<Table>("string") {
+        for fname in ["find", "match", "gmatch", "gsub"] {
+            if let Ok(orig) = string_tbl.get::<Function>(fname) {
+                let wrapped = lua.create_function(move |_lua, args: MultiValue| {
+                    // Pattern is typically the 2nd argument (after the subject string).
+                    let vals: Vec<LuaValue> = args.into_vec();
+                    if vals.len() >= 2 {
+                        if let LuaValue::String(pat) = &vals[1] {
+                            if pat.as_bytes().len() > MAX_PATTERN_LEN {
+                                return Err(mlua::Error::runtime(format!(
+                                    "string pattern exceeds {MAX_PATTERN_LEN} bytes"
+                                )));
+                            }
+                        }
+                    }
+                    orig.call::<MultiValue>(MultiValue::from_vec(vals))
+                })?;
+                string_tbl.set(fname, wrapped)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -841,13 +997,37 @@ fn apply_invocation_guards(lua: &Lua) -> mlua::Result<()> {
     let timeout_ms = INVOCATION_TIMEOUT_MS.get();
     let instruction_limit = INVOCATION_INSTRUCTION_LIMIT.get();
     let _ = lua.set_memory_limit(PLUGIN_MEMORY_LIMIT_BYTES)?;
-    let start = Instant::now();
+    // Absolute deadline is set once per invocation and never reset across HTTP pauses (H10).
+    let fresh = INVOCATION_DEADLINE.with(|d| {
+        if d.get().is_none() {
+            d.set(Some(
+                Instant::now() + std::time::Duration::from_millis(timeout_ms as u64),
+            ));
+            true
+        } else {
+            false
+        }
+    });
+    if fresh {
+        INVOCATION_ABORTED.with(|a| a.set(false));
+    }
     let remaining = AtomicU64::new(instruction_limit);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(64),
         move |_lua, _debug| {
+            if INVOCATION_ABORTED.with(|a| a.get()) {
+                return Err(mlua::Error::runtime(
+                    "plugin execution aborted: instruction/timeout limit exceeded",
+                ));
+            }
             let left = remaining.fetch_sub(64, Ordering::Relaxed);
-            if left <= 64 || start.elapsed().as_millis() >= timeout_ms {
+            let deadline_hit = INVOCATION_DEADLINE.with(|d| {
+                d.get()
+                    .map(|deadline| Instant::now() >= deadline)
+                    .unwrap_or(false)
+            });
+            if left <= 64 || deadline_hit {
+                INVOCATION_ABORTED.with(|a| a.set(true));
                 return Err(mlua::Error::runtime(
                     "plugin execution aborted: instruction/timeout limit exceeded",
                 ));
@@ -861,16 +1041,52 @@ fn apply_invocation_guards(lua: &Lua) -> mlua::Result<()> {
 fn clear_invocation_guards(lua: &Lua) {
     let _ = lua.remove_hook();
     let _ = lua.set_memory_limit(0);
+    INVOCATION_DEADLINE.with(|d| d.set(None));
+    // Keep ABORTED sticky until the next apply_invocation_guards so host callbacks can re-raise.
 }
 
 /// Temporarily pause Lua instruction hooks (e.g. during blocking outbound HTTP).
+/// Absolute wall-clock deadline is NOT reset (H10).
 pub(crate) fn with_paused_guards<R, F>(lua: &Lua, f: F) -> mlua::Result<R>
 where
     F: FnOnce() -> mlua::Result<R>,
 {
-    clear_invocation_guards(lua);
+    if INVOCATION_ABORTED.with(|a| a.get()) {
+        return Err(mlua::Error::runtime(
+            "plugin execution aborted: instruction/timeout limit exceeded",
+        ));
+    }
+    // Remove instruction hook but keep absolute deadline intact.
+    let _ = lua.remove_hook();
+    let _ = lua.set_memory_limit(0);
+    // Check deadline before and after the host call.
+    let deadline_hit = || {
+        INVOCATION_DEADLINE.with(|d| {
+            d.get()
+                .map(|deadline| Instant::now() >= deadline)
+                .unwrap_or(false)
+        })
+    };
+    if deadline_hit() {
+        INVOCATION_ABORTED.with(|a| a.set(true));
+        return Err(mlua::Error::runtime(
+            "plugin execution aborted: instruction/timeout limit exceeded",
+        ));
+    }
     let result = f();
+    if deadline_hit() {
+        INVOCATION_ABORTED.with(|a| a.set(true));
+        let _ = apply_invocation_guards(lua);
+        return Err(mlua::Error::runtime(
+            "plugin execution aborted: instruction/timeout limit exceeded",
+        ));
+    }
     let _ = apply_invocation_guards(lua);
+    if INVOCATION_ABORTED.with(|a| a.get()) {
+        return Err(mlua::Error::runtime(
+            "plugin execution aborted: instruction/timeout limit exceeded",
+        ));
+    }
     result
 }
 
@@ -1108,7 +1324,34 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     lua.to_value(value)
 }
 
+const LUA_JSON_MAX_DEPTH: usize = 64;
+const LUA_JSON_MAX_NODES: usize = 10_000;
+
 pub(crate) fn lua_to_json_full(lua: &Lua, value: LuaValue) -> mlua::Result<Value> {
+    // M14: bound recursion/nodes so deeply nested tables cannot stack-overflow.
+    // Keep mlua's serde path so `existan.array` empty tables stay `[]`.
+    fn check_bounds(value: &LuaValue, depth: usize, nodes: &mut usize) -> mlua::Result<()> {
+        if depth > LUA_JSON_MAX_DEPTH {
+            return Err(mlua::Error::runtime(
+                "Lua value exceeds maximum nesting depth (64)",
+            ));
+        }
+        *nodes += 1;
+        if *nodes > LUA_JSON_MAX_NODES {
+            return Err(mlua::Error::runtime(
+                "Lua value exceeds maximum node count (10000)",
+            ));
+        }
+        if let LuaValue::Table(t) = value {
+            for pair in t.clone().pairs::<LuaValue, LuaValue>() {
+                let (_k, v) = pair?;
+                check_bounds(&v, depth + 1, nodes)?;
+            }
+        }
+        Ok(())
+    }
+    let mut nodes = 0usize;
+    check_bounds(&value, 0, &mut nodes)?;
     lua.from_value(value)
 }
 
@@ -1318,6 +1561,37 @@ mod unit_tests {
             err.contains("instruction/timeout") || err.contains("aborted"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn lua_to_json_rejects_deep_nesting() {
+        let lua = create_sandbox().unwrap();
+        // Build a table nested deeper than LUA_JSON_MAX_DEPTH.
+        let script = r#"
+          local t = {}
+          local cur = t
+          for i = 1, 80 do
+            local n = {}
+            cur.child = n
+            cur = n
+          end
+          return t
+        "#;
+        let val = lua.load(script).eval::<LuaValue>().unwrap();
+        let err = lua_to_json_full(&lua, val).unwrap_err().to_string();
+        assert!(
+            err.contains("nesting depth") || err.contains("depth"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn lua_to_json_empty_array_metatable() {
+        let lua = create_sandbox().unwrap();
+        let table = lua.create_table().unwrap();
+        table.set_metatable(Some(lua.array_metatable())).unwrap();
+        let json = lua_to_json_full(&lua, LuaValue::Table(table)).unwrap();
+        assert!(json.is_array(), "expected [], got {json}");
     }
 
     #[test]

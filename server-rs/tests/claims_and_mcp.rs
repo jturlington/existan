@@ -242,7 +242,7 @@ async fn expired_lease_takeover() {
         .unwrap();
 
     let (_agent, token, _) = db
-        .create_agent("First", "member", None, None, None)
+        .create_agent("First", "member", None, None, None, None, None)
         .unwrap();
     let agent_row = db.resolve_agent_token(&token).unwrap();
     let actor = RequestActor {
@@ -250,6 +250,7 @@ async fn expired_lease_takeover() {
         id: agent_row.id,
         name: agent_row.name,
         role: agent_row.role,
+        project_scope: agent_row.token_project_ids,
     };
     let (claimed, _) = db.claim_card(card.id, &actor, 900).unwrap();
     assert!(claimed.is_claimed);
@@ -259,7 +260,7 @@ async fn expired_lease_takeover() {
     assert!(!stale.is_claimed);
 
     let (_agent2, token2, _) = db
-        .create_agent("Second", "member", None, None, None)
+        .create_agent("Second", "member", None, None, None, None, None)
         .unwrap();
     let agent2 = db.resolve_agent_token(&token2).unwrap();
     let actor2 = RequestActor {
@@ -267,6 +268,7 @@ async fn expired_lease_takeover() {
         id: agent2.id,
         name: agent2.name,
         role: agent2.role,
+        project_scope: agent2.token_project_ids,
     };
     let (taken, renewed) = db.claim_card(card.id, &actor2, 900).unwrap();
     assert!(!renewed);

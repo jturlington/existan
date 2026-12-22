@@ -23,6 +23,7 @@
     <a href="#quick-start">Quick Start</a> ·
     <a href="#connect-an-ai-agent">Connect an Agent</a> ·
     <a href="#lua-plugins">Lua Plugins</a> ·
+    <a href="#multi-org-hosting">Multi-org Hosting</a> ·
     <a href="#how-it-works">How It Works</a> ·
     <a href="#configuration">Configuration</a>
   </p>
@@ -169,6 +170,17 @@ export EXISTAN_PLUGINS_DIR=./plugins/examples
 
 - Starter library: [`plugins/examples/`](plugins/examples/) (seventeen ready-to-run scripts)
 - Developer reference: [`docs/plugins.md`](docs/plugins.md)
+
+## Multi-org Hosting
+
+Run many isolated workspaces on one Ubuntu/Debian server: hardened Docker + gVisor, Caddy HTTPS per `*.BASE_DOMAIN`, and host-side Litestream/rclone to Backblaze B2. Org creation is intentional and CLI-only.
+
+```bash
+sudo ./deploy/multi-org/install.sh --base-domain boards.example.com --acme-email ops@example.com
+sudo existan-org create acme-co   # prints SETUP_URL + one-time SETUP_TOKEN
+```
+
+Full guide: [`docs/multi-org-hosting.md`](docs/multi-org-hosting.md).
 
 ## Configuration
 

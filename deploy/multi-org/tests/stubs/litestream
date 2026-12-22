@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LOG="${STUB_LOG:-/tmp/existan-stub-docker.log}"
+printf 'LITESTREAM' >>"$LOG"
+printf '\t%s' "$@" >>"$LOG"
+printf '\n' >>"$LOG"
+
+# Support: litestream restore ... -o <path> ...
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -n "$out" ]; then
+  mkdir -p "$(dirname "$out")"
+  printf 'restored' >"$out"
+fi
+exit 0

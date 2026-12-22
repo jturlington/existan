@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Stub docker for existan-org tests. Records argv to STUB_LOG.
+set -euo pipefail
+LOG="${STUB_LOG:-/tmp/existan-stub-docker.log}"
+STATE="${STUB_STATE_DIR:-/tmp/existan-stub-state}"
+mkdir -p "$STATE/containers" "$STATE/networks"
+printf 'DOCKER' >>"$LOG"
+printf '\t%s' "$@" >>"$LOG"
+printf '\n' >>"$LOG"
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  version)
+    echo "${STUB_DOCKER_VERSION:-27.3.1}"
+    ;;
+  info)
+    # Claim runsc is registered.
+    echo '{"runsc":{},"runc":{}}'
+    ;;
+  inspect)
+    # Usage: docker inspect [-f fmt] name
+    fmt=""
+    name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -f|--format) fmt="$2"; shift ;;
+        *) name="$1" ;;
+      esac
+      shift
+    done
+    if [ -f "$STATE/containers/$name" ]; then
+      if [ -n "$fmt" ]; then
+        # Minimal template support used by existan-org
+        case "$fmt" in
+          *Status*) echo "running" ;;
+          *) echo "ok" ;;
+        esac
+      fi
+      exit 0
+    fi
+    if [ -f "$STATE/networks/$name" ]; then
+      exit 0
+    fi
+    # caddy container presence
+    if [ "$name" = "${EXISTAN_CADDY_CONTAINER:-existan-caddy}" ] && [ -f "$STATE/caddy" ]; then
+      exit 0
+    fi
+    exit 1
+    ;;
+  network)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      create)
+        net=""
+        internal=false
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --driver|--label|-o) shift ;;
+            --internal) internal=true ;;
+            -*) ;;
+            *) net="$1" ;;
+          esac
+          shift || true
+        done
+        printf 'internal=%s\nid=%s\n' "$internal" "stubid$(printf '%s' "$net" | cksum | cut -d' ' -f1)xxxxxxxx" >"$STATE/networks/$net"
+        echo "$net"
+        ;;
+      inspect)
+        fmt=""
+        net=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -f|--format) fmt="$2"; shift ;;
+            *) net="$1" ;;
+          esac
+          shift
+        done
+        [ -f "$STATE/networks/$net" ] || exit 1
+        case "$fmt" in
+          *.Internal*) sed -n 's/^internal=//p' "$STATE/networks/$net" ;;
+          *.Id*) sed -n 's/^id=//p' "$STATE/networks/$net" ;;
+          *Subnet*) echo "172.30.0.0/24" ;;
+          *) echo "{}" ;;
+        esac
+        exit 0
+        ;;
+      ls) exit 0 ;;
+      connect)
+        # network connect NET CONTAINER
+        exit 0
+        ;;
+      disconnect)
+        exit 0
+        ;;
+      rm)
+        rm -f "$STATE/networks/${1:-}"
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  run)
+    # Find --name
+    name=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--name" ]; then name="$a"; fi
+      prev="$a"
+    done
+    if [ -n "$name" ]; then
+      echo "cid-$name" >"$STATE/containers/$name"
+      echo "cid-$name"
+    else
+      echo "cid-unknown"
+    fi
+    ;;
+  stop|start|rm|logs|kill|exec)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac

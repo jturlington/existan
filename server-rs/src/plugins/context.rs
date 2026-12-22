@@ -29,6 +29,8 @@ pub fn actor_context(db: &Db, actor: &RequestActor) -> Value {
         "name": actor.name,
         "role": actor.role,
         "is_agent": actor.is_agent(),
+        // Propagated so before_*/after_* hooks can rebind CALLER_PROJECT_SCOPE.
+        "project_scope": actor.project_scope,
     })
 }
 
@@ -332,11 +334,23 @@ pub fn build_after_comment_ctx(
 }
 
 /// System actor representing a plugin for attributed comments/mutations.
+/// Privilege is capped to the caller's role (never escalate a viewer to member).
 pub fn plugin_actor(plugin_id: &str) -> RequestActor {
+    plugin_actor_for(plugin_id, "member")
+}
+
+pub fn plugin_actor_for(plugin_id: &str, caller_role: &str) -> RequestActor {
+    let role = match caller_role {
+        "admin" => "admin",
+        "member" => "member",
+        _ => "viewer",
+    };
     RequestActor {
         actor_type: "agent".into(),
         id: format!("plugin:{plugin_id}"),
         name: format!("plugin:{plugin_id}"),
-        role: "member".into(),
+        role: role.into(),
+        // Propagate caller's project allowlist so Lua board APIs cannot cross projects.
+        project_scope: crate::plugins::current_caller_project_scope(),
     }
 }

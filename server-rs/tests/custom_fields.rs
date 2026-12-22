@@ -64,7 +64,7 @@ async fn setup_admin(app: axum::Router) -> (axum::Router, String) {
         .body(Body::from(
             serde_json::to_vec(&json!({
                 "email": "admin@example.com",
-                "password": "adminpass",
+                "password": "adminpass1234",
                 "display_name": "Admin"
             }))
             .unwrap(),
@@ -112,7 +112,7 @@ async fn invite_and_accept(
             serde_json::to_vec(&json!({
                 "code": code,
                 "email": email,
-                "password": "memberpass",
+                "password": "memberpass12",
                 "display_name": email
             }))
             .unwrap(),

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LOG="${STUB_LOG:-/tmp/existan-stub-docker.log}"
+printf 'IPTABLES' >>"$LOG"
+printf '\t%s' "$@" >>"$LOG"
+printf '\n' >>"$LOG"
+# -C (check) always reports "rule absent" so inserts are exercised.
+if [ "${1:-}" = "-C" ]; then
+  exit 1
+fi
+exit 0

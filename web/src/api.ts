@@ -41,6 +41,8 @@ export type AuthStatus = {
   authenticated: boolean;
   mode: "open" | "auth" | string;
   needs_setup: boolean;
+  /** True when first-admin setup requires EXISTAN_SETUP_TOKEN. */
+  setup_token_required?: boolean;
   user: AuthUser | null;
   role?: UserRole | string | null;
 };
@@ -126,6 +128,7 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
       authenticated: false,
       mode: "auth",
       needs_setup: false,
+      setup_token_required: false,
       user: null,
     };
   }
@@ -133,6 +136,7 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
     authenticated?: boolean;
     mode?: string;
     needs_setup?: boolean;
+    setup_token_required?: boolean;
     user?: AuthUser | null;
     actor_type?: string;
     role?: string;
@@ -142,6 +146,7 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
       authenticated: false,
       mode: data.mode ?? "auth",
       needs_setup: Boolean(data.needs_setup),
+      setup_token_required: Boolean(data.setup_token_required),
       user: null,
     };
   }
@@ -149,6 +154,7 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
     authenticated: Boolean(data.authenticated && data.user),
     mode: data.mode ?? "open",
     needs_setup: Boolean(data.needs_setup),
+    setup_token_required: Boolean(data.setup_token_required),
     user: data.user ?? null,
     role: data.role ?? data.user?.role ?? null,
   };
@@ -163,11 +169,23 @@ export async function setupAdmin(input: {
   email: string;
   password: string;
   display_name?: string;
+  setup_token?: string;
 }): Promise<AuthUser> {
+  const body: Record<string, string> = {
+    email: input.email,
+    password: input.password,
+  };
+  if (input.display_name) {
+    body.display_name = input.display_name;
+  }
+  const token = input.setup_token?.trim();
+  if (token) {
+    body.setup_token = token;
+  }
   const resp = await apiFetch("/api/auth/setup", {
     method: "POST",
     headers: jsonHeaders,
-    body: JSON.stringify(input),
+    body: JSON.stringify(body),
   });
   if (!resp.ok) {
     throw new Error(await readError(resp));

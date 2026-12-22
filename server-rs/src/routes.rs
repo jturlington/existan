@@ -1,8 +1,9 @@
 //! HTTP routes matching the `kanban.py` / `web` JSON contract.
 
 use crate::auth::{
-    json_with_cookie, parse_cookie, request_wants_secure_cookie, session_clear_cookie,
-    session_set_cookie, SESSION_COOKIE, SESSION_TTL_SECS,
+    argon2_semaphore, clamp_invite_expiry_hours, constant_time_eq_str, dummy_password_verify,
+    global_auth_limiter, json_with_cookie, parse_session_cookie, request_wants_secure_cookie,
+    same_origin_ok, session_clear_cookie, session_set_cookie, verify_password, SESSION_TTL_SECS,
 };
 use crate::console::{actor_label, emit_access, emit_event};
 use crate::db::{Db, DbError};
@@ -354,6 +355,7 @@ async fn resolve_actor_optional(
                 id: agent.id,
                 name: agent.name,
                 role: agent.role,
+                project_scope: agent.token_project_ids,
             }));
         }
     }
@@ -362,7 +364,7 @@ async fn resolve_actor_optional(
         return Ok(Some(RequestActor::local_user()));
     }
 
-    if let Some(raw) = parse_cookie(&parts.headers, SESSION_COOKIE) {
+    if let Some(raw) = parse_session_cookie(&parts.headers) {
         if let Some(user) = with_db(state, |db| db.resolve_session_token(raw))? {
             return Ok(Some(RequestActor::from_user(&user)));
         }
@@ -385,7 +387,29 @@ impl FromRequestParts<AppState> for AuthActor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        Ok(AuthActor(resolve_actor(state, parts).await?))
+        let actor = resolve_actor(state, parts).await?;
+        // M11: cookie-authenticated mutating requests must be same-origin.
+        // Bearer/agent tokens are not subject to browser CSRF via cookies.
+        let method = &parts.method;
+        let is_mutating = !matches!(
+            *method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
+        if is_mutating && !actor.is_agent() {
+            let has_bearer = parts
+                .headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.starts_with("Bearer "))
+                .unwrap_or(false);
+            let has_cookie = parse_session_cookie(&parts.headers).is_some();
+            if has_cookie && !has_bearer && !same_origin_ok(&parts.headers) {
+                return Err(ApiError(DbError::Forbidden(
+                    "Cross-site requests are not allowed for cookie sessions.".into(),
+                )));
+            }
+        }
+        Ok(AuthActor(actor))
     }
 }
 
@@ -433,6 +457,48 @@ fn require_write(actor: &RequestActor) -> Result<(), ApiError> {
         )));
     }
     Ok(())
+}
+
+fn require_scoped_project(actor: &RequestActor, project_id: i64) -> Result<(), ApiError> {
+    if actor.allows_project(project_id) {
+        Ok(())
+    } else {
+        Err(ApiError(DbError::Forbidden(
+            "Agent token is not scoped to this project.".into(),
+        )))
+    }
+}
+
+fn require_card_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    card_id: i64,
+) -> Result<crate::models::Card, ApiError> {
+    let card = with_db(state, |db| db.get_card(card_id))?;
+    if let Some(pid) = card.project_id {
+        require_scoped_project(actor, pid)?;
+    }
+    Ok(card)
+}
+
+fn require_column_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    column_id: &str,
+) -> Result<crate::models::BoardColumn, ApiError> {
+    let column = with_db(state, |db| db.get_column(column_id))?;
+    require_scoped_project(actor, column.project_id)?;
+    Ok(column)
+}
+
+fn require_tag_in_scope(
+    state: &AppState,
+    actor: &RequestActor,
+    tag_id: &str,
+) -> Result<crate::models::ProjectTag, ApiError> {
+    let tag = with_db(state, |db| db.get_tag(tag_id))?;
+    require_scoped_project(actor, tag.project_id)?;
+    Ok(tag)
 }
 
 /// Shared project create/edit/archive/delete: admin or member (not viewer).
@@ -620,13 +686,53 @@ fn normalize_webhook_project_ids(value: Option<&Value>) -> Result<Option<Vec<i64
     }
 }
 
+/// Agent token `project_ids`: empty array is reject (deny-all is never useful at create).
+fn normalize_agent_token_project_ids(value: Option<&Value>) -> Result<Option<Vec<i64>>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) if arr.is_empty() => Err(ApiError(DbError::BadRequest(
+            "project_ids must not be an empty array.".into(),
+        ))),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(n) = item.as_i64().filter(|n| *n > 0) else {
+                    return Err(ApiError(DbError::BadRequest(
+                        "project_ids must be an array of positive integers.".into(),
+                    )));
+                };
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            out.sort_unstable();
+            Ok(if out.is_empty() { None } else { Some(out) })
+        }
+        _ => Err(ApiError(DbError::BadRequest(
+            "project_ids must be an array of positive integers.".into(),
+        ))),
+    }
+}
+
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let journal = with_db(&state, |db| db.journal_mode()).unwrap_or_else(|_| "unknown".into());
-    Json(json!({
-        "ok": true,
-        "engine": "rust-sqlite",
-        "journal_mode": journal,
-    }))
+    // Never panic on a poisoned lock — report degraded health instead (M13).
+    let journal = match state.db.lock() {
+        Ok(db) => db.journal_mode().unwrap_or_else(|_| "unknown".into()),
+        Err(_) => "lock-poisoned".to_string(),
+    };
+    let ok = journal != "lock-poisoned";
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(json!({
+            "ok": ok,
+            "engine": "rust-sqlite",
+            "journal_mode": journal,
+        })),
+    )
 }
 
 /// GET /api/plugins — plugin registry status (any authenticated actor).
@@ -715,6 +821,15 @@ async fn plugin_http_route(
     )
 }
 
+fn role_rank(role: &str) -> u8 {
+    match role {
+        "admin" => 3,
+        "member" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
 fn dispatch_plugin_http(
     state: &AppState,
     actor: &RequestActor,
@@ -747,10 +862,19 @@ fn dispatch_plugin_http(
             .map_err(|e| ApiError(DbError::NotFound(e)))?
     };
 
-    let (handler, lua) = found;
+    let (handler, lua, min_role) = found;
+    // Plugin HTTP routes (including GET/HEAD) default to member. Viewers may only
+    // hit a route when it explicitly opts in with min_role = "viewer".
+    let required = min_role.unwrap_or_else(|| "member".into());
+    if role_rank(&actor.role) < role_rank(&required) {
+        return Err(ApiError(DbError::Forbidden(format!(
+            "Plugin route requires role '{required}' or higher."
+        ))));
+    }
+
     let actor_json = with_db(state, |db| Ok(actor_context(db, actor)))?;
     let query_map = parse_query_map(query);
-    let header_map = header_map_to_json(headers);
+    let header_map = header_map_to_json_stripped(headers);
     let body_value = parse_plugin_request_body(headers, body);
 
     let req = json!({
@@ -762,9 +886,11 @@ fn dispatch_plugin_http(
         "actor": actor_json,
     });
 
+    crate::plugins::set_caller_context(actor);
     let result = PluginEngine::with_active_engine_shared(&state.plugins, || {
         PluginEngine::invoke_http_route(plugin, &lua, &handler, &req)
     });
+    crate::plugins::clear_caller_context();
 
     match result {
         Ok(resp) => Ok(plugin_http_response_to_axum(resp)),
@@ -825,9 +951,17 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn header_map_to_json(headers: &HeaderMap) -> Map<String, Value> {
+fn header_map_to_json_stripped(headers: &HeaderMap) -> Map<String, Value> {
+    // M10: never forward Cookie / Authorization into plugin handlers.
     let mut out = Map::new();
     for (k, v) in headers.iter() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("cookie")
+            || name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
         if let Ok(s) = v.to_str() {
             out.insert(k.to_string(), Value::String(s.to_string()));
         }
@@ -853,10 +987,33 @@ fn parse_plugin_request_body(headers: &HeaderMap, body: &Bytes) -> Value {
     }
 }
 
+fn plugin_response_header_allowed(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    // M10: block Set-Cookie and other sensitive hop-by-hop / privilege headers.
+    !matches!(
+        n.as_str(),
+        "set-cookie"
+            | "set-cookie2"
+            | "authorization"
+            | "proxy-authenticate"
+            | "www-authenticate"
+            | "cookie"
+            | "content-security-policy"
+            | "x-frame-options"
+            | "location"
+    )
+}
+
 fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Response {
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
-    let mut builder = Response::builder().status(status);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Content-Security-Policy", "sandbox")
+        .header("X-Content-Type-Options", "nosniff");
     for (k, v) in &resp.headers {
+        if !plugin_response_header_allowed(k) {
+            continue;
+        }
         if let (Ok(name), Ok(value)) = (
             axum::http::HeaderName::try_from(k.as_str()),
             axum::http::HeaderValue::try_from(v.as_str()),
@@ -894,6 +1051,17 @@ fn plugin_http_response_to_axum(resp: crate::plugins::PluginHttpResponse) -> Res
     }
 }
 
+/// True when first-admin setup is still required AND `EXISTAN_SETUP_TOKEN` is configured.
+fn setup_token_required(needs_setup: bool) -> bool {
+    if !needs_setup {
+        return false;
+    }
+    match std::env::var("EXISTAN_SETUP_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => true,
+        _ => false,
+    }
+}
+
 async fn auth_me(
     State(state): State<AppState>,
     MaybeAuth(actor): MaybeAuth,
@@ -904,6 +1072,7 @@ async fn auth_me(
     } else {
         false
     };
+    let setup_token_required = setup_token_required(needs_setup);
 
     if let Some(actor) = actor {
         if actor.is_agent() {
@@ -920,6 +1089,7 @@ async fn auth_me(
                 "user": Value::Null,
                 "mode": mode,
                 "needs_setup": needs_setup,
+                "setup_token_required": setup_token_required,
             })));
         }
         let user = if state.auth_enabled {
@@ -946,6 +1116,7 @@ async fn auth_me(
             "user": user,
             "mode": mode,
             "needs_setup": false,
+            "setup_token_required": false,
         })));
     }
 
@@ -957,6 +1128,7 @@ async fn auth_me(
         "user": Value::Null,
         "mode": mode,
         "needs_setup": needs_setup,
+        "setup_token_required": setup_token_required,
     })))
 }
 
@@ -971,8 +1143,70 @@ async fn auth_mode(State(state): State<AppState>) -> Result<impl IntoResponse, A
         "mode": mode,
         "engine": "rust-sqlite",
         "needs_setup": needs_setup,
+        "setup_token_required": setup_token_required(needs_setup),
         "auth_enabled": state.auth_enabled,
     })))
+}
+
+/// N5: ignore XFF unless EXISTAN_TRUST_PROXY=1 (trusted reverse proxy).
+/// When trusted, take the rightmost non-loopback *valid* IP hop and bucket IPv6 by /64.
+/// Invalid (non-IP) hops are skipped — never used as rate-limit bucket keys.
+pub fn client_ip_from_headers(headers: &HeaderMap) -> String {
+    let trust_proxy = crate::http_security::env_truthy("EXISTAN_TRUST_PROXY");
+    if !trust_proxy {
+        // Fail closed: untrusted peers cannot spoof XFF.
+        return "direct".into();
+    }
+    let xff = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if xff.is_empty() {
+        return "direct".into();
+    }
+    let mut chosen = None;
+    for hop in xff.split(',').map(str::trim).rev() {
+        if hop.is_empty() {
+            continue;
+        }
+        let Ok(addr) = hop.parse::<std::net::IpAddr>() else {
+            // Skip garbage / non-IP entries; do not use as bucket key.
+            continue;
+        };
+        if addr.is_loopback() {
+            continue;
+        }
+        chosen = Some(addr);
+        break;
+    }
+    match chosen {
+        Some(std::net::IpAddr::V6(v6)) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return v4.to_string();
+            }
+            // Bucket IPv6 by /64.
+            let seg = v6.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                seg[0], seg[1], seg[2], seg[3]
+            )
+        }
+        Some(v4) => v4.to_string(),
+        None => "direct".into(),
+    }
+}
+
+fn auth_rate_limit_or_err(headers: &HeaderMap, account: &str) -> Result<(), ApiError> {
+    let ip = client_ip_from_headers(headers);
+    let limiter = global_auth_limiter();
+    if !limiter.check_and_hit(&format!("ip:{ip}"))
+        || !limiter.check_and_hit(&format!("acct:{}", account.to_ascii_lowercase()))
+    {
+        return Err(ApiError(DbError::BadRequest(
+            "Too many auth attempts. Try again shortly.".into(),
+        )));
+    }
+    Ok(())
 }
 
 async fn auth_setup(
@@ -989,6 +1223,19 @@ async fn auth_setup(
         .email
         .as_deref()
         .ok_or_else(|| ApiError(DbError::BadRequest("Email is required.".into())))?;
+    auth_rate_limit_or_err(&headers, email)?;
+    // H4: when EXISTAN_SETUP_TOKEN is set, require matching setup_token (constant-time).
+    if let Ok(expected) = std::env::var("EXISTAN_SETUP_TOKEN") {
+        let expected = expected.trim();
+        if !expected.is_empty() {
+            let provided = body.setup_token.as_deref().unwrap_or("");
+            if !constant_time_eq_str(expected, provided) {
+                return Err(ApiError(DbError::Unauthorized(
+                    "Invalid or missing setup token.".into(),
+                )));
+            }
+        }
+    }
     let password = body
         .password
         .as_deref()
@@ -1039,8 +1286,45 @@ async fn auth_login(
     let password = body
         .password
         .as_deref()
-        .ok_or_else(|| ApiError(DbError::BadRequest("Password is required.".into())))?;
-    let (user, token) = with_db(&state, |db| db.authenticate_user(email, password))?;
+        .ok_or_else(|| ApiError(DbError::BadRequest("Password is required.".into())))?
+        .to_string();
+    auth_rate_limit_or_err(&headers, email)?;
+
+    // H12: load hash under DB lock, verify Argon2 outside via spawn_blocking + semaphore.
+    let loaded = with_db(&state, |db| db.load_user_for_login(email))?;
+    let (user, hash) = match loaded {
+        Some(v) => v,
+        None => {
+            let _permit = argon2_semaphore()
+                .acquire()
+                .await
+                .map_err(|_| ApiError(DbError::BadRequest("auth overloaded".into())))?;
+            let pw = password.clone();
+            let _ = tokio::task::spawn_blocking(move || dummy_password_verify(&pw))
+                .await
+                .map_err(|_| ApiError(DbError::BadRequest("auth worker failed".into())))?;
+            return Err(ApiError(DbError::Unauthorized(
+                "Invalid email or password.".into(),
+            )));
+        }
+    };
+    {
+        let _permit = argon2_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| ApiError(DbError::BadRequest("auth overloaded".into())))?;
+        let pw = password.clone();
+        let hash_c = hash.clone();
+        let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash_c))
+            .await
+            .map_err(|_| ApiError(DbError::BadRequest("auth worker failed".into())))?;
+        if !ok {
+            return Err(ApiError(DbError::Unauthorized(
+                "Invalid email or password.".into(),
+            )));
+        }
+    }
+    let token = with_db(&state, |db| db.create_session_for_user(&user.id))?;
     let secure = cookie_secure_for(&state, &headers);
     Ok(json_with_cookie(
         StatusCode::OK,
@@ -1057,7 +1341,7 @@ async fn auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(raw) = parse_cookie(&headers, SESSION_COOKIE) {
+    if let Some(raw) = parse_session_cookie(&headers) {
         let _ = with_db(&state, |db| db.delete_session_by_token(raw));
     }
     let secure = cookie_secure_for(&state, &headers);
@@ -1070,6 +1354,7 @@ async fn auth_logout(
 
 async fn auth_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AuthActor(actor): AuthActor,
     Json(body): Json<AuthBody>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1078,6 +1363,12 @@ async fn auth_password(
             "Agents cannot change passwords.".into(),
         )));
     }
+    if !same_origin_ok(&headers) {
+        return Err(ApiError(DbError::Forbidden(
+            "Cross-site password changes are not allowed.".into(),
+        )));
+    }
+    auth_rate_limit_or_err(&headers, &actor.id)?;
     if !state.auth_enabled {
         return Err(ApiError(DbError::BadRequest(
             "Password changes require auth mode.".into(),
@@ -1091,8 +1382,9 @@ async fn auth_password(
         .as_deref()
         .or(body.password.as_deref())
         .ok_or_else(|| ApiError(DbError::BadRequest("new_password is required.".into())))?;
+    let keep = parse_session_cookie(&headers);
     with_db(&state, |db| {
-        db.change_password(&actor.id, current, new_password)
+        db.change_password(&actor.id, current, new_password, keep)
     })?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1115,6 +1407,7 @@ async fn auth_accept_invite(
         .email
         .as_deref()
         .ok_or_else(|| ApiError(DbError::BadRequest("Email is required.".into())))?;
+    auth_rate_limit_or_err(&headers, email)?;
     let password = body
         .password
         .as_deref()
@@ -1217,7 +1510,10 @@ async fn admin_create_invite(
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_user(&actor)?;
     let role = body.role.as_deref().unwrap_or("member");
-    let expires_secs = body.expires_in_hours.map(|h| h.saturating_mul(3600));
+    let expires_secs = Some(
+        clamp_invite_expiry_hours(body.expires_in_hours)
+            .map_err(|e| ApiError(DbError::BadRequest(e)))?,
+    );
     let (invite, code) = with_db(&state, |db| {
         db.create_invite(&actor.id, body.email.as_deref(), role, expires_secs)
     })?;
@@ -1251,6 +1547,10 @@ async fn list_projects(
     let projects = with_db(&state, |db| {
         db.list_projects_for_user(uid.as_deref())
     })?;
+    let projects: Vec<_> = projects
+        .into_iter()
+        .filter(|p| actor.allows_project(p.id))
+        .collect();
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -1287,6 +1587,7 @@ async fn patch_project(
     Json(body): Json<PatchProjectBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_project_mutator(&actor)?;
+    require_scoped_project(&actor, id)?;
     let before = with_db(&state, |db| db.get_project(id))?;
     let project = with_db(&state, |db| {
         db.patch_project(
@@ -1328,6 +1629,7 @@ async fn delete_project(
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_project_mutator(&actor)?;
+    require_scoped_project(&actor, id)?;
     let name = with_db(&state, |db| db.get_project(id)).map(|p| p.name)?;
     with_db(&state, |db| db.delete_project(id))?;
     emit_event("[PROJECT]", format!("deleted id={id} name='{name}'"));
@@ -1400,10 +1702,11 @@ struct MetricsQuery {
 
 async fn project_metrics(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
     Query(q): Query<MetricsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_scoped_project(&actor, id)?;
     let days = parse_metrics_days(q.days.as_deref()).ok_or_else(|| {
         ApiError(DbError::BadRequest(
             "days must be an integer between 7 and 90.".into(),
@@ -1415,7 +1718,7 @@ async fn project_metrics(
 
 async fn list_columns_query(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let project_id = q
@@ -1424,15 +1727,17 @@ async fn list_columns_query(
     if project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, project_id)?;
     let columns = with_db(&state, |db| db.list_columns(project_id))?;
     Ok(Json(json!({ "columns": columns })))
 }
 
 async fn list_project_columns(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_scoped_project(&actor, id)?;
     let columns = with_db(&state, |db| db.list_columns(id))?;
     Ok(Json(json!({ "columns": columns })))
 }
@@ -1444,6 +1749,7 @@ async fn create_project_column(
     Json(body): Json<CreateColumnBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    require_scoped_project(&actor, id)?;
     let stage = body.stage_type.as_deref().unwrap_or("active");
     let column = with_db(&state, |db| {
         db.create_column(
@@ -1475,6 +1781,7 @@ async fn create_column_query(
         .get("project_id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| ApiError(DbError::BadRequest("project_id is required.".into())))?;
+    require_scoped_project(&actor, project_id)?;
     let name = body
         .get("name")
         .and_then(|v| v.as_str())
@@ -1506,6 +1813,7 @@ async fn patch_column(
     Json(body): Json<PatchColumnBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    let _ = require_column_in_scope(&state, &actor, &id)?;
     let wip = match body.wip_limit {
         Some(Value::Null) => Some(None),
         Some(Value::Number(n)) => Some(n.as_i64()),
@@ -1540,6 +1848,7 @@ async fn reorder_project_columns(
     Json(body): Json<ReorderColumnsBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    require_scoped_project(&actor, id)?;
     let columns = with_db(&state, |db| db.reorder_columns(id, &body.column_ids))?;
     emit_event(
         "[COLUMN]",
@@ -1554,6 +1863,7 @@ async fn delete_column(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin_role(&actor)?;
+    let _ = require_column_in_scope(&state, &actor, &id)?;
     with_db(&state, |db| db.delete_column(&id))?;
     emit_event("[COLUMN]", format!("deleted {id}"));
     Ok(Json(json!({ "deleted": true, "id": id })))
@@ -1561,15 +1871,20 @@ async fn delete_column(
 
 async fn list_cards(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     if let Some(pid) = q.project_id {
         if pid < 1 {
             return Err(ApiError(DbError::BadRequest("Invalid project_id.".into())));
         }
+        require_scoped_project(&actor, pid)?;
     }
     let cards = with_db(&state, |db| db.list_cards(q.project_id))?;
+    let cards: Vec<_> = cards
+        .into_iter()
+        .filter(|c| c.project_id.map(|pid| actor.allows_project(pid)).unwrap_or(true))
+        .collect();
     Ok(Json(json!({ "cards": cards })))
 }
 
@@ -1579,6 +1894,9 @@ async fn create_card(
     Json(body): Json<CardWriteBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    if let Some(pid) = body.project_id {
+        require_scoped_project(&actor, pid)?;
+    }
     check_before_card_create(&state.plugins, &state.db, &actor, &body)
         .map_err(ApiError::from)?;
     let card = with_db(&state, |db| db.create_card_as(&body, &actor))?;
@@ -1619,9 +1937,9 @@ async fn patch_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let before = require_card_in_scope(&state, &actor, id)?;
     check_before_card_move(&state.plugins, &state.db, &actor, id, &body)
         .map_err(ApiError::from)?;
-    let before = with_db(&state, |db| db.get_card(id))?;
     let previous_status = before.status.clone();
     let from_column = before
         .column_id
@@ -1684,6 +2002,7 @@ async fn delete_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let card = with_db(&state, |db| db.take_card(id))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1710,7 +2029,7 @@ async fn claim_card(
     }
     let ttl = clamp_claim_ttl(body.ok().and_then(|Json(b)| b.ttl_seconds));
     let who = actor_label(&actor.actor_type, &actor.name);
-    let card = with_db(&state, |db| db.get_card(id))?;
+    let card = require_card_in_scope(&state, &actor, id)?;
     check_before_card_claim(&state.plugins, &state.db, &actor, &card)
         .map_err(ApiError::from)?;
     match with_db(&state, |db| db.claim_card(id, &actor, ttl)) {
@@ -1774,6 +2093,7 @@ async fn release_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let card = with_db(&state, |db| db.release_card(id, &actor))?;
     let key = card.display_key.as_deref().unwrap_or("?");
     emit_event(
@@ -1810,6 +2130,7 @@ async fn claim_next_card(
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid project id.".into())));
     }
+    require_scoped_project(&actor, id)?;
     let body = body.ok().map(|Json(b)| b).unwrap_or_default();
     let ttl = clamp_claim_ttl(body.ttl_seconds);
     let card = claim_next_respecting_plugins(
@@ -1847,21 +2168,23 @@ async fn claim_next_card(
 
 async fn list_transitions(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     if id < 1 {
         return Err(ApiError(DbError::BadRequest("Invalid card id.".into())));
     }
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let transitions = with_db(&state, |db| db.list_transitions(id))?;
     Ok(Json(json!({ "transitions": transitions })))
 }
 
 async fn list_subtasks(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtasks = with_db(&state, |db| db.list_subtasks(id))?;
     Ok(Json(json!({ "subtasks": subtasks })))
 }
@@ -1873,6 +2196,7 @@ async fn create_subtask(
     Json(body): Json<CreateSubtaskBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtask = with_db(&state, |db| {
         db.create_subtask(id, &body.title, body.position)
     })?;
@@ -1886,6 +2210,7 @@ async fn patch_subtask(
     Json(body): Json<PatchSubtaskBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let subtask = with_db(&state, |db| {
         db.patch_subtask(
             id,
@@ -1904,15 +2229,17 @@ async fn delete_subtask(
     Path((id, subtask_id)): Path<(i64, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     with_db(&state, |db| db.delete_subtask(id, &subtask_id))?;
     Ok(Json(json!({ "deleted": true, "id": subtask_id })))
 }
 
 async fn list_comments(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let comments = with_db(&state, |db| db.list_comments(id))?;
     Ok(Json(json!({ "comments": comments })))
 }
@@ -1924,6 +2251,7 @@ async fn create_comment(
     Json(body): Json<CreateCommentBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let comment = with_db(&state, |db| {
         db.create_comment_as(id, &body.body, &actor)
     })?;
@@ -1946,15 +2274,17 @@ async fn delete_comment(
     Path((id, comment_id)): Path<(i64, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     with_db(&state, |db| db.delete_comment(id, &comment_id))?;
     Ok(Json(json!({ "deleted": true, "id": comment_id })))
 }
 
 async fn list_dependencies(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let dependencies = with_db(&state, |db| db.list_dependencies(id))?;
     Ok(Json(json!({ "dependencies": dependencies })))
 }
@@ -1966,6 +2296,7 @@ async fn create_dependency(
     Json(body): Json<DependencyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let relation = body
         .relation_type
         .as_deref()
@@ -1982,6 +2313,8 @@ async fn create_dependency(
             "source_card_id, target_card_id, and relation_type are required.".into(),
         ))
     })?;
+    let _ = require_card_in_scope(&state, &actor, source)?;
+    let _ = require_card_in_scope(&state, &actor, target)?;
     let dependency = with_db(&state, |db| {
         db.create_dependency(id, source, target, relation)
     })?;
@@ -1998,6 +2331,7 @@ async fn delete_dependency(
     Json(body): Json<DependencyBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_card_in_scope(&state, &actor, id)?;
     let relation = body
         .relation_type
         .as_deref()
@@ -2018,6 +2352,8 @@ async fn delete_dependency(
             "source_card_id, target_card_id, and relation_type are required.".into(),
         ))
     })?;
+    let _ = require_card_in_scope(&state, &actor, source)?;
+    let _ = require_card_in_scope(&state, &actor, target)?;
     with_db(&state, |db| {
         db.delete_dependency(id, source, target, relation)
     })?;
@@ -2031,7 +2367,7 @@ async fn delete_dependency(
 
 async fn list_tags(
     State(state): State<AppState>,
-    AuthActor(_actor): AuthActor,
+    AuthActor(actor): AuthActor,
     Query(q): Query<ProjectIdQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let project_id = q
@@ -2040,6 +2376,7 @@ async fn list_tags(
     if project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, project_id)?;
     let tags = with_db(&state, |db| db.list_tags(project_id))?;
     Ok(Json(json!({ "tags": tags })))
 }
@@ -2053,6 +2390,7 @@ async fn create_tag(
     if body.project_id < 1 {
         return Err(ApiError(DbError::BadRequest("project_id is required.".into())));
     }
+    require_scoped_project(&actor, body.project_id)?;
     let tag = with_db(&state, |db| {
         db.create_tag(body.project_id, &body.name, &body.color_hex)
     })?;
@@ -2065,6 +2403,7 @@ async fn delete_tag(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(&actor)?;
+    let _ = require_tag_in_scope(&state, &actor, &id)?;
     with_db(&state, |db| db.delete_tag(&id))?;
     Ok(Json(json!({ "deleted": true, "id": id })))
 }
@@ -2095,6 +2434,7 @@ async fn create_agent(
     let events = normalize_webhook_events(body.webhook_events.as_ref())?;
     let project_ids = normalize_webhook_project_ids(body.webhook_project_ids.as_ref())?;
     let role = body.role.as_deref().unwrap_or("member");
+    let token_project_ids = normalize_agent_token_project_ids(body.project_ids.as_ref())?;
     let (agent, token, webhook_secret) = with_db(&state, |db| {
         db.create_agent(
             &body.name,
@@ -2102,6 +2442,8 @@ async fn create_agent(
             body.webhook_url.as_deref(),
             events,
             project_ids,
+            body.expires_in_hours,
+            token_project_ids,
         )
     })?;
     emit_event(

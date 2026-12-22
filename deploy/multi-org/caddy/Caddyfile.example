@@ -1,0 +1,6 @@
+{
+	email admin@example.com
+}
+
+# Per-org routes are written by existan-org into this directory:
+import /etc/caddy/existan-orgs.d/*.caddy

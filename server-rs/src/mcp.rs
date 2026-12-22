@@ -63,6 +63,7 @@ fn resolve_agent(state: &AppState, headers: &HeaderMap) -> Result<RequestActor, 
                 id: agent.id,
                 name: agent.name,
                 role: agent.role,
+                project_scope: agent.token_project_ids,
             })
         }
         Err(_) => Err(unauthorized_http("Invalid or revoked agent token.")),
@@ -342,20 +343,22 @@ fn dispatch_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let projects = with_db_mcp(state, |db| db.list_projects())?;
-            let filtered: Vec<_> = if include_archived {
-                projects
-            } else {
-                projects.into_iter().filter(|p| !p.archived).collect()
-            };
+            let filtered: Vec<_> = projects
+                .into_iter()
+                .filter(|p| include_archived || !p.archived)
+                .filter(|p| actor.allows_project(p.id))
+                .collect();
             Ok(json!({ "projects": filtered }))
         }
         "list_columns" => {
             let project_id = require_i64(&args, "project_id")?;
+            require_scoped_project(actor, project_id)?;
             let columns = with_db_mcp(state, |db| db.list_columns(project_id))?;
             Ok(json!({ "columns": columns }))
         }
         "list_cards" => {
             let project_id = require_i64(&args, "project_id")?;
+            require_scoped_project(actor, project_id)?;
             let column_id = args.get("column_id").and_then(|v| v.as_str());
             let search = args.get("search").and_then(|v| v.as_str());
             let unclaimed_only = args
@@ -370,6 +373,7 @@ fn dispatch_tool(
         }
         "get_card" => {
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             with_db_mcp(state, |db| db.get_card_detail_json(card_id))
         }
         "create_card" => {
@@ -381,6 +385,9 @@ fn dispatch_tool(
             let body: CardWriteBody = serde_json::from_value(args).map_err(|e| {
                 DbError::BadRequest(format!("Invalid create_card arguments: {e}"))
             })?;
+            if let Some(pid) = body.project_id {
+                require_scoped_project(actor, pid)?;
+            }
             check_before_card_create(&state.plugins, &state.db, actor, &body)?;
             let card = with_db_mcp(state, |db| db.create_card_as(&body, actor))?;
             if let Ok(ctx) = with_db_mcp(state, |db| {
@@ -399,6 +406,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let mut patch_args = args.clone();
             if let Some(obj) = patch_args.as_object_mut() {
                 obj.remove("card_id");
@@ -435,6 +443,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let column_id = require_str(&args, "column_id")?.to_string();
             let position = args.get("position").and_then(|v| v.as_f64());
             let body = CardWriteBody {
@@ -465,6 +474,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let body_text = require_str(&args, "body")?;
             let comment =
                 with_db_mcp(state, |db| db.create_comment_as(card_id, body_text, actor))?;
@@ -484,8 +494,8 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            let card = require_scoped_card(state, actor, card_id)?;
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
-            let card = with_db_mcp(state, |db| db.get_card(card_id))?;
             check_before_card_claim(&state.plugins, &state.db, actor, &card)?;
             let (card, renewed) =
                 with_db_mcp(state, |db| db.claim_card(card_id, actor, ttl))?;
@@ -505,6 +515,7 @@ fn dispatch_tool(
                 ));
             }
             let card_id = require_i64(&args, "card_id")?;
+            require_scoped_card(state, actor, card_id)?;
             let card = with_db_mcp(state, |db| db.release_card(card_id, actor))?;
             if let Ok(ctx) = with_db_mcp(state, |db| {
                 let project = db.get_project(card.project_id.unwrap_or(0))?;
@@ -522,6 +533,7 @@ fn dispatch_tool(
                 ));
             }
             let project_id = require_i64(&args, "project_id")?;
+            require_scoped_project(actor, project_id)?;
             let column_id = args.get("column_id").and_then(|v| v.as_str());
             let work_type = args.get("work_type").and_then(|v| v.as_str());
             let ttl = clamp_claim_ttl(args.get("ttl_seconds").and_then(|v| v.as_i64()));
@@ -544,6 +556,7 @@ fn dispatch_tool(
         }
         "get_metrics" => {
             let project_id = require_i64(&args, "project_id")?;
+            require_scoped_project(actor, project_id)?;
             let days_raw = args.get("days").map(|v| match v {
                 Value::Number(n) => n.to_string(),
                 Value::String(s) => s.clone(),
@@ -570,9 +583,22 @@ fn call_plugin_mcp_tool(
         .lock()
         .map_err(|_| DbError::BadRequest("Plugin engine lock poisoned.".into()))?
         .find_plugin_mcp_tool(name);
-    let Some((plugin_id, handler, lua)) = found else {
+    let Some((plugin_id, handler, lua, min_role)) = found else {
         return Err(DbError::BadRequest(format!("Unknown tool: {name}")));
     };
+    // H11: plugin MCP tools default to member; honor optional min_role.
+    let required = min_role.unwrap_or_else(|| "member".into());
+    let rank = |r: &str| match r {
+        "admin" => 3u8,
+        "member" => 2,
+        "viewer" => 1,
+        _ => 0,
+    };
+    if rank(&actor.role) < rank(&required) {
+        return Err(DbError::Forbidden(format!(
+            "Tool '{name}' requires role '{required}' or higher."
+        )));
+    }
     PluginEngine::with_active_engine_shared(&state.plugins, || {
         PluginEngine::invoke_plugin_mcp_tool(&plugin_id, &lua, &handler, &args, actor)
             .map_err(DbError::BadRequest)
@@ -584,6 +610,28 @@ fn require_i64(args: &Value, key: &str) -> Result<i64, DbError> {
         .and_then(|v| v.as_i64())
         .filter(|n| *n > 0)
         .ok_or_else(|| DbError::BadRequest(format!("{key} is required.")))
+}
+
+fn require_scoped_project(actor: &RequestActor, project_id: i64) -> Result<(), DbError> {
+    if actor.allows_project(project_id) {
+        Ok(())
+    } else {
+        Err(DbError::Forbidden(
+            "Agent token is not scoped to this project.".into(),
+        ))
+    }
+}
+
+fn require_scoped_card(
+    state: &AppState,
+    actor: &RequestActor,
+    card_id: i64,
+) -> Result<crate::models::Card, DbError> {
+    let card = with_db_mcp(state, |db| db.get_card(card_id))?;
+    if let Some(pid) = card.project_id {
+        require_scoped_project(actor, pid)?;
+    }
+    Ok(card)
 }
 
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, DbError> {

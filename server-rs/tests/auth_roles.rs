@@ -65,7 +65,7 @@ async fn setup_admin(app: axum::Router) -> (axum::Router, String) {
         "/api/auth/setup",
         Some(json!({
             "email": "admin@example.com",
-            "password": "adminpass",
+            "password": "adminpass1234",
             "display_name": "Admin"
         })),
         None,
@@ -112,7 +112,7 @@ async fn first_run_setup_login_logout() {
         "/api/auth/setup",
         Some(json!({
             "email": "other@example.com",
-            "password": "adminpass"
+            "password": "adminpass1234"
         })),
         None,
     )
@@ -134,7 +134,7 @@ async fn first_run_setup_login_logout() {
         "/api/auth/login",
         Some(json!({
             "email": "admin@example.com",
-            "password": "adminpass"
+            "password": "adminpass1234"
         })),
         None,
     )
@@ -165,7 +165,7 @@ async fn bad_password_is_401() {
 async fn expired_session_is_logged_out() {
     let db = Db::open_in_memory().unwrap();
     let (user, _) = db
-        .setup_admin("admin@example.com", "Admin", "adminpass")
+        .setup_admin("admin@example.com", "Admin", "adminpass1234")
         .unwrap();
     let expired = db.create_expired_session_for_tests(&user.id).unwrap();
     let app = test_router_with_auth(db, true);
@@ -180,14 +180,14 @@ async fn expired_session_is_logged_out() {
 async fn role_enforcement_viewer_member_admin() {
     let db = Db::open_in_memory().unwrap();
     let (admin, admin_token) = db
-        .setup_admin("admin@example.com", "Admin", "adminpass")
+        .setup_admin("admin@example.com", "Admin", "adminpass1234")
         .unwrap();
     let viewer = db
-        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass", "viewer")
+        .create_user_with_password("viewer@example.com", "Viewer", "viewerpass12", "viewer")
         .unwrap();
     let viewer_token = db.create_session(&viewer.id).unwrap();
     let member = db
-        .create_user_with_password("member@example.com", "Member", "memberpass", "member")
+        .create_user_with_password("member@example.com", "Member", "memberpass12", "member")
         .unwrap();
     let member_token = db.create_session(&member.id).unwrap();
     let _ = admin;
@@ -296,7 +296,7 @@ async fn invite_redeem_and_replay() {
         Some(json!({
             "code": code,
             "email": "member@example.com",
-            "password": "memberpass",
+            "password": "memberpass12",
             "display_name": "Member"
         })),
         None,
@@ -314,7 +314,7 @@ async fn invite_redeem_and_replay() {
         Some(json!({
             "code": code,
             "email": "other@example.com",
-            "password": "memberpass"
+            "password": "memberpass12"
         })),
         None,
     )
@@ -330,8 +330,8 @@ async fn password_change() {
         "POST",
         "/api/auth/password",
         Some(json!({
-            "current_password": "adminpass",
-            "new_password": "newadminpass"
+            "current_password": "adminpass1234",
+            "new_password": "newadminpass1"
         })),
         Some(&cookie),
     )
@@ -344,7 +344,7 @@ async fn password_change() {
         "/api/auth/login",
         Some(json!({
             "email": "admin@example.com",
-            "password": "adminpass"
+            "password": "adminpass1234"
         })),
         None,
     )
@@ -357,7 +357,7 @@ async fn password_change() {
         "/api/auth/login",
         Some(json!({
             "email": "admin@example.com",
-            "password": "newadminpass"
+            "password": "newadminpass1"
         })),
         None,
     )

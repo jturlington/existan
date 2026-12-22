@@ -1,0 +1,26 @@
+[Unit]
+Description=Litestream continuous SQLite replication for Existan orgs
+Documentation=https://litestream.io/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/existan-host/config.env
+EnvironmentFile=-/etc/existan-host/b2.env
+ExecStart=/usr/local/bin/litestream replicate -config /etc/existan-host/litestream.yml
+# Litestream does not reload its config; existan-org restarts the unit instead.
+Restart=always
+RestartSec=5
+StateDirectory=litestream
+# Host-side only - never run inside tenant containers.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+# Org data dirs live under /srv/existan/orgs/<slug>/data (systemd has no globs).
+# /etc/existan-host is intentionally read-only here.
+ReadWritePaths=/srv/existan/orgs
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

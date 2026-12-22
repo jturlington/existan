@@ -131,41 +131,42 @@ pub async fn deliver_webhook_once(
     delivery_id: &str,
     body: &[u8],
 ) -> (bool, Option<u16>, Option<String>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(WEBHOOK_POST_TIMEOUT_SEC))
-        .user_agent("existan-webhooks/1.0")
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, None, Some(e.to_string())),
-    };
+    let policy = crate::http_security::OutboundHttpPolicy::for_webhooks();
+    if let Err(e) = crate::http_security::validate_webhook_url(url) {
+        return (false, None, Some(e));
+    }
     let signature = sign_webhook_body(secret, body);
-    let result = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("X-Existan-Event", event)
-        .header("X-Existan-Delivery", delivery_id)
-        .header("X-Existan-Signature", signature)
-        .body(body.to_vec())
-        .send()
-        .await;
-    match result {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let _ = resp.bytes().await;
+    let headers = vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("X-Existan-Event".into(), event.to_string()),
+        ("X-Existan-Delivery".into(), delivery_id.to_string()),
+        ("X-Existan-Signature".into(), signature),
+    ];
+    match crate::http_security::hardened_request(
+        "POST",
+        url,
+        &headers,
+        Some(body.to_vec()),
+        &policy,
+    )
+    .await
+    {
+        Ok((status, _, _bytes)) => {
+            // Response body already capped/discarded inside hardened_request.
             if (200..300).contains(&status) {
                 (true, Some(status), None)
             } else {
-                (
-                    false,
-                    Some(status),
-                    Some(format!("HTTP {status}")),
-                )
+                (false, Some(status), Some(format!("HTTP {status}")))
             }
         }
         Err(err) => {
-            let status = err.status().map(|s| s.as_u16());
-            (false, status, Some(err.to_string()))
+            // Redact query strings from error text.
+            let safe = err
+                .split('?')
+                .next()
+                .unwrap_or(err.as_str())
+                .to_string();
+            (false, None, Some(safe))
         }
     }
 }

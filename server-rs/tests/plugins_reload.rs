@@ -297,7 +297,7 @@ async fn reload_requires_admin_when_auth_enabled() {
         .body(Body::from(
             serde_json::to_vec(&json!({
                 "email": "admin@example.com",
-                "password": "adminpass",
+                "password": "adminpass1234",
                 "display_name": "Admin"
             }))
             .unwrap(),
@@ -338,7 +338,7 @@ async fn reload_requires_admin_when_auth_enabled() {
             serde_json::to_vec(&json!({
                 "code": code,
                 "email": "member@example.com",
-                "password": "memberpass",
+                "password": "memberpass12",
                 "display_name": "Member"
             }))
             .unwrap(),

@@ -3,19 +3,31 @@ services:
     build: .
     image: existan:latest
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 1.0
     volumes:
       - existan_data:/data
+      - existan_plugins:/plugins
     environment:
       EXISTAN_HOST: "0.0.0.0"
       EXISTAN_PORT: "8765"
       EXISTAN_DB_PATH: "/data/existan.db"
+      EXISTAN_PLUGINS_DIR: "/plugins"
       EXISTAN_AUTH: "1"
       # Set to 1 when terminating TLS at a reverse proxy:
       # EXISTAN_COOKIE_SECURE: "1"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/api/health"]
+      test: ["CMD", "/usr/local/bin/existan", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -23,3 +35,4 @@ services:
 
 volumes:
   existan_data:
+  existan_plugins:
